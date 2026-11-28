@@ -1726,6 +1726,15 @@ pub fn blocking_jsonl_family_write_lock_with_timeout(
     jsonl_path: &Path,
     lock_timeout_ms: Option<u64>,
 ) -> Result<JsonlFamilyWriteLock> {
+    #[cfg(unix)]
+    if jsonl_path
+        .file_name()
+        .is_some_and(is_disposable_jsonl_staging_name)
+    {
+        return Err(BeadsError::Config(
+            "Disposable JSONL staging names are reserved and cannot be export destinations".into(),
+        ));
+    }
     match fs::symlink_metadata(jsonl_path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
             return Err(BeadsError::Config(format!(
@@ -2501,16 +2510,22 @@ pub fn try_sync_lock(beads_dir: &Path) -> Result<Option<File>> {
     }
 }
 
+#[derive(Debug)]
 struct TempFileGuard {
     path: PathBuf,
     persist: bool,
+    #[cfg(unix)]
+    owned: Option<(PinnedJsonlName, path::JsonlFileIdentity, File)>,
 }
 
 impl TempFileGuard {
+    #[cfg(test)]
     fn new(path: PathBuf) -> Self {
         Self {
             path,
             persist: false,
+            #[cfg(unix)]
+            owned: None,
         }
     }
 
@@ -2518,7 +2533,60 @@ impl TempFileGuard {
         Self {
             path,
             persist: true,
+            #[cfg(unix)]
+            owned: None,
         }
+    }
+
+    /// Arm cleanup only after proving that this name still identifies the
+    /// newly created descriptor. Keep a locked descriptor alive so another
+    /// exporter cannot reap an active stage, even in this same process.
+    #[cfg(unix)]
+    fn new_pinned(name: PinnedJsonlName, file: &File) -> Result<Self> {
+        use rustix::fs::{FlockOperation, flock};
+        use std::os::unix::fs::MetadataExt;
+
+        let source = name
+            .open_optional_regular()?
+            .ok_or_else(|| BeadsError::SyncConflict {
+                message: "New JSONL staging file disappeared before ownership was established"
+                    .into(),
+            })?;
+        let metadata = file.metadata()?;
+        if (metadata.dev(), metadata.ino())
+            != (source.identity().device_id(), source.identity().inode())
+            || metadata.nlink() != 1
+        {
+            return Err(BeadsError::SyncConflict {
+                message: "New JSONL staging file changed before ownership was established".into(),
+            });
+        }
+        let retained = file.try_clone()?;
+        flock(&retained, FlockOperation::NonBlockingLockExclusive).map_err(std::io::Error::from)?;
+        Ok(Self {
+            path: name.display_path().to_path_buf(),
+            persist: false,
+            owned: Some((name, source.identity(), retained)),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn new_pinned(name: PinnedJsonlName, _file: &File) -> Result<Self> {
+        // Exact handle-relative unlink is unavailable here. Do not replace
+        // conservative retention with a path-based deletion.
+        Ok(Self::new_retained(name.display_path().to_path_buf()))
+    }
+
+    /// The family authority still excludes other exporters. Release the
+    /// writing lease before independently opening the finished bytes, since
+    /// some shared filesystems enforce advisory locks as mandatory I/O locks.
+    fn release_staging_lock(&self) -> Result<()> {
+        #[cfg(unix)]
+        if let Some((_, _, file)) = self.owned.as_ref() {
+            rustix::fs::flock(file, rustix::fs::FlockOperation::Unlock)
+                .map_err(std::io::Error::from)?;
+        }
+        Ok(())
     }
 
     fn persist(&mut self) {
@@ -2529,6 +2597,27 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if !self.persist {
+            #[cfg(unix)]
+            if let Some((name, identity, file)) = self.owned.as_ref() {
+                use std::os::unix::fs::MetadataExt;
+
+                let cleanup = (|| -> Result<()> {
+                    if file.metadata()?.nlink() != 1 {
+                        return Err(BeadsError::SyncConflict {
+                            message: "JSONL staging file acquired another link before cleanup"
+                                .into(),
+                        });
+                    }
+                    name.remove_regular_if_identity(*identity)?;
+                    name.parent().fsync()?;
+                    Ok(())
+                })();
+                if let Err(error) = cleanup {
+                    tracing::warn!(path = %self.path.display(), %error,
+                        "Could not certify owned JSONL staging cleanup or its durability");
+                }
+                return;
+            }
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -2537,6 +2626,7 @@ impl Drop for TempFileGuard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConditionalPublicationHookPhase {
     PreCreate,
+    PostCreate,
     PreCommit,
     PostRename,
     ParentFsync,
@@ -2695,7 +2785,7 @@ where
         output_name.parent().verify_route()?;
         let mut probes = Vec::with_capacity(2);
         for attempt in 0..MAX_JSONL_TEMP_PATH_ATTEMPTS {
-            let path = export_temp_path_for_attempt(output_name.display_path(), attempt);
+            let path = jsonl_staging_path_for_attempt(output_name.display_path(), attempt);
             let name = output_name.with_sibling_path(&path)?;
             let Some(file) = name.create_new_regular_if_absent()? else {
                 continue;
@@ -3068,6 +3158,14 @@ where
     jsonl_authority.verify_jsonl_authority()?;
     let output_name = jsonl_authority.pinned_name_for_target(output_path)?;
     let staged_name = jsonl_authority.pinned_sibling(temp_path)?;
+    #[cfg(unix)]
+    if is_disposable_jsonl_staging_name(staged_name.leaf()) {
+        return Err(BeadsError::SyncConflict {
+            message:
+                "Disposable JSONL stage must be durably promoted before conditional publication"
+                    .into(),
+        });
+    }
     verify_expected_jsonl_source_state_observed(
         output_name.capture_optional()?.as_ref(),
         None,
@@ -3277,55 +3375,265 @@ fn export_temp_path_for_attempt(output_path: &Path, attempt: u32) -> PathBuf {
     output_path.with_extension(format!("jsonl.{retry_suffix}.tmp"))
 }
 
-fn create_jsonl_temp_file(output_path: &Path, config: &ExportConfig) -> Result<(PathBuf, File)> {
-    io_stats::record_full_write();
-    for attempt in 0..MAX_JSONL_TEMP_PATH_ATTEMPTS {
-        let temp_path = export_temp_path_for_attempt(output_path, attempt);
+/// These names contain only disposable, unpublished bytes. In particular,
+/// they must never be the source of an exchange with a live generation.
+fn jsonl_staging_path_for_attempt(output_path: &Path, attempt: u32) -> PathBuf {
+    #[cfg(unix)]
+    {
+        let mut leaf = output_path.file_name().unwrap_or_default().to_os_string();
+        leaf.push(format!(".br-stage.{}.{attempt}.tmp", std::process::id()));
+        output_path.with_file_name(leaf)
+    }
+    #[cfg(not(unix))]
+    export_temp_path_for_attempt(output_path, attempt)
+}
 
-        if let Some(ref beads_dir) = config.beads_dir {
-            validate_temp_file_path(
-                &temp_path,
-                output_path,
-                beads_dir,
-                config.allow_external_jsonl,
-            )?;
-            tracing::debug!(
-                temp_path = %temp_path.display(),
-                target_path = %output_path.display(),
-                "Temp file path validated"
-            );
-        }
+#[cfg(unix)]
+fn is_jsonl_staging_name_for_target(name: &std::ffi::OsStr, target: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes()
+        .strip_prefix(target.as_encoded_bytes())
+        .and_then(|suffix| std::str::from_utf8(suffix).ok())
+        .is_some_and(path::is_jsonl_staging_suffix)
+}
 
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+#[cfg(unix)]
+fn is_disposable_jsonl_staging_name(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    bytes
+        .windows(b".br-stage.".len())
+        .rposition(|window| window == b".br-stage.")
+        .and_then(|start| std::str::from_utf8(&bytes[start..]).ok())
+        .is_some_and(path::is_jsonl_staging_suffix)
+}
+
+/// Reclaim only the new, explicitly disposable namespace while holding this
+/// exact target's authority. PID liveness and file age cannot establish
+/// ownership: legacy numeric names can contain displaced recovery data.
+#[cfg(unix)]
+fn cleanup_jsonl_staging_files(authority: &JsonlFamilyWriteLock) -> Result<usize> {
+    use rustix::fs::{FlockOperation, flock};
+    use std::os::unix::fs::MetadataExt;
+
+    authority.verify_jsonl_authority()?;
+    let output = &authority.pinned_jsonl_name;
+    let names = match output.sibling_names() {
+        Ok(names) => names,
+        Err(error) => {
+            tracing::warn!(%error, "Could not enumerate abandoned JSONL staging files");
+            return Ok(0);
         }
-        match options.open(&temp_path) {
-            Ok(temp_file) => {
-                apply_trusted_group_jsonl_permissions(&temp_path, &temp_file)?;
-                return Ok((temp_path, temp_file));
+    };
+    let mut removed = 0;
+    for leaf in names {
+        if !is_jsonl_staging_name_for_target(&leaf, output.leaf()) {
+            continue;
+        }
+        let name = output.with_leaf(&leaf)?;
+        let cleanup = (|| -> Result<bool> {
+            let Some(source) = name.open_optional_regular()? else {
+                return Ok(false);
+            };
+            if source.as_file().metadata()?.nlink() != 1 {
+                return Ok(false);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if fs::symlink_metadata(&temp_path)
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
-                {
-                    return Err(BeadsError::Config(format!(
-                        "Temporary export file already exists: {}",
-                        temp_path.display()
-                    )));
-                }
+            match flock(source.as_file(), FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::WOULDBLOCK) => return Ok(false),
+                Err(error) => return Err(BeadsError::Io(error.into())),
             }
-            Err(error) => return Err(error.into()),
+            authority.verify_jsonl_authority()?;
+            // Recheck after locking; never unlink a shared/hard-linked inode.
+            if source.as_file().metadata()?.nlink() != 1 {
+                return Ok(false);
+            }
+            name.remove_regular_if_identity(source.identity())?;
+            Ok(true)
+        })();
+        match cleanup {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(error) => tracing::warn!(path = %name.display_path().display(), %error,
+                "Could not certify cleanup of a JSONL staging entry"),
+        }
+    }
+    authority.verify_jsonl_authority()?;
+    if removed != 0 {
+        if let Err(error) = authority.fsync_pinned_parent() {
+            tracing::warn!(%error, "Abandoned JSONL staging cleanup durability is uncertain");
+        }
+        tracing::debug!(removed, "Removed abandoned JSONL staging files");
+    }
+    Ok(removed)
+}
+
+#[cfg(not(unix))]
+fn cleanup_jsonl_staging_files(authority: &JsonlFamilyWriteLock) -> Result<usize> {
+    authority.verify_jsonl_authority()?;
+    Ok(0)
+}
+
+#[derive(Debug)]
+struct JsonlTempFile {
+    path: PathBuf,
+    name: PinnedJsonlName,
+    file: File,
+    guard: TempFileGuard,
+}
+
+/// No live generation is touched here. The no-clobber hard-link fallback
+/// keeps promotion usable on filesystems that reject flagged renames (#419).
+#[cfg(unix)]
+fn move_jsonl_stage_to_recovery(
+    staged: &PinnedJsonlName,
+    retained: &PinnedJsonlName,
+    identity: path::JsonlFileIdentity,
+) -> Result<()> {
+    use rustix::fs::{AtFlags, linkat};
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::{RenameFlags, renameat_with};
+
+        let renamed = if flagged_rename_forced_unsupported() {
+            Err(rustix::io::Errno::INVAL)
+        } else {
+            renameat_with(
+                staged.parent().as_file(),
+                staged.leaf(),
+                retained.parent().as_file(),
+                retained.leaf(),
+                RenameFlags::NOREPLACE,
+            )
+        };
+        match renamed {
+            Ok(()) => return Ok(()),
+            Err(error) if flagged_rename_unsupported(error) => {}
+            Err(error) => return Err(BeadsError::Io(error.into())),
         }
     }
 
+    linkat(
+        staged.parent().as_file(),
+        staged.leaf(),
+        retained.parent().as_file(),
+        retained.leaf(),
+        AtFlags::empty(),
+    )
+    .map_err(|error| BeadsError::Io(error.into()))?;
+    let linked = retained
+        .open_optional_regular()?
+        .ok_or_else(|| BeadsError::SyncConflict {
+            message: "JSONL recovery link disappeared during staging promotion".into(),
+        })?;
+    if linked.identity() != identity {
+        return Err(BeadsError::SyncConflict {
+            message: "JSONL recovery link changed during staging promotion".into(),
+        });
+    }
+    staged.remove_regular_if_identity(identity)
+}
+
+/// Leave the disposable namespace durably before any operation can exchange
+/// a live generation into this name, or promise to retain a rejected candidate.
+/// A crash before promotion leaves discardable bytes; a crash after promotion
+/// leaves a legacy recovery name that the scavenger never removes.
+fn retain_jsonl_temp_file(
+    name: PinnedJsonlName,
+    guard: TempFileGuard,
+    output_path: &Path,
+    authority: &JsonlFamilyWriteLock,
+) -> Result<(PathBuf, PinnedJsonlName, TempFileGuard)> {
+    retain_jsonl_temp_file_with(name, guard, output_path, authority, |authority| {
+        authority.fsync_pinned_parent()
+    })
+}
+
+#[cfg(unix)]
+fn retain_jsonl_temp_file_with<SyncParent>(
+    name: PinnedJsonlName,
+    mut guard: TempFileGuard,
+    output_path: &Path,
+    authority: &JsonlFamilyWriteLock,
+    sync_parent: SyncParent,
+) -> Result<(PathBuf, PinnedJsonlName, TempFileGuard)>
+where
+    SyncParent: FnOnce(&JsonlFamilyWriteLock) -> std::io::Result<()>,
+{
+    authority.verify_jsonl_authority()?;
+    let _ = authority.pinned_name_for_target(output_path)?;
+    guard.release_staging_lock()?;
+    let identity = guard
+        .owned
+        .as_ref()
+        .map(|(_, identity, _)| *identity)
+        .ok_or_else(|| BeadsError::SyncConflict {
+            message: "JSONL staging promotion requires ownership of the created file".into(),
+        })?;
+    let staged = name
+        .open_optional_regular()?
+        .ok_or_else(|| BeadsError::SyncConflict {
+            message: "JSONL stage disappeared before recovery promotion".into(),
+        })?;
+    if staged.identity() != identity {
+        return Err(BeadsError::SyncConflict {
+            message: "JSONL stage changed before recovery promotion".into(),
+        });
+    }
+    for attempt in 0..MAX_JSONL_TEMP_PATH_ATTEMPTS {
+        let retained_path = export_temp_path_for_attempt(output_path, attempt);
+        let retained = authority.pinned_sibling(&retained_path)?;
+        if retained.open_optional_regular()?.is_some() {
+            continue;
+        }
+        match move_jsonl_stage_to_recovery(&name, &retained, identity) {
+            Ok(()) => {}
+            Err(BeadsError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        guard.persist();
+        let promoted =
+            retained
+                .open_optional_regular()?
+                .ok_or_else(|| BeadsError::SyncConflict {
+                    message: "Promoted JSONL recovery file disappeared".into(),
+                })?;
+        if promoted.identity() != identity {
+            return Err(BeadsError::SyncConflict {
+                message: "Promoted JSONL recovery file changed identity".into(),
+            });
+        }
+        // This is an ordering barrier, not merely cleanup durability: without
+        // it a crash could put a displaced live generation back in the
+        // disposable namespace. Never publish if the barrier fails.
+        sync_parent(authority)?;
+        authority.verify_jsonl_authority()?;
+        return Ok((
+            retained_path.clone(),
+            retained,
+            TempFileGuard::new_retained(retained_path),
+        ));
+    }
     Err(BeadsError::Config(format!(
-        "Failed to allocate temporary export file for {}",
+        "Failed to allocate retained JSONL recovery file for {}",
         output_path.display()
     )))
+}
+
+#[cfg(not(unix))]
+fn retain_jsonl_temp_file_with<SyncParent>(
+    name: PinnedJsonlName,
+    guard: TempFileGuard,
+    _output_path: &Path,
+    authority: &JsonlFamilyWriteLock,
+    _sync_parent: SyncParent,
+) -> Result<(PathBuf, PinnedJsonlName, TempFileGuard)>
+where
+    SyncParent: FnOnce(&JsonlFamilyWriteLock) -> std::io::Result<()>,
+{
+    authority.verify_jsonl_authority()?;
+    Ok((name.display_path().to_path_buf(), name, guard))
 }
 
 fn create_pinned_jsonl_temp_file_with<Validate, Hook>(
@@ -3333,7 +3641,7 @@ fn create_pinned_jsonl_temp_file_with<Validate, Hook>(
     jsonl_authority: &JsonlFamilyWriteLock,
     mut validate: Validate,
     mut hook: Hook,
-) -> Result<(PathBuf, PinnedJsonlName, File)>
+) -> Result<JsonlTempFile>
 where
     Validate: FnMut(&Path) -> Result<()>,
     Hook: FnMut(ConditionalPublicationHookPhase) -> Result<()>,
@@ -3341,22 +3649,30 @@ where
     io_stats::record_full_write();
     jsonl_authority.verify_jsonl_authority()?;
     let _ = jsonl_authority.pinned_name_for_target(output_path)?;
+    cleanup_jsonl_staging_files(jsonl_authority)?;
     hook(ConditionalPublicationHookPhase::PreCreate)?;
 
     for attempt in 0..MAX_JSONL_TEMP_PATH_ATTEMPTS {
-        let temp_path = export_temp_path_for_attempt(output_path, attempt);
+        let temp_path = jsonl_staging_path_for_attempt(output_path, attempt);
         validate(&temp_path)?;
         let pinned_temp = jsonl_authority.pinned_sibling(&temp_path)?;
         let Some(temp_file) = pinned_temp.create_new_regular_if_absent()? else {
             continue;
         };
+        let guard = TempFileGuard::new_pinned(pinned_temp.clone(), &temp_file)?;
+        hook(ConditionalPublicationHookPhase::PostCreate)?;
 
         // The file was created through the retained directory handle. A route
         // substitution can therefore never redirect creation, but it still
         // invalidates ordinary success and must be surfaced immediately.
         jsonl_authority.verify_jsonl_authority()?;
         apply_trusted_group_jsonl_permissions(&temp_path, &temp_file)?;
-        return Ok((temp_path, pinned_temp, temp_file));
+        return Ok(JsonlTempFile {
+            path: temp_path,
+            name: pinned_temp,
+            file: temp_file,
+            guard,
+        });
     }
 
     Err(BeadsError::Config(format!(
@@ -3369,7 +3685,7 @@ fn create_full_export_temp_file_under_authority(
     output_path: &Path,
     config: &ExportConfig,
     jsonl_authority: &JsonlFamilyWriteLock,
-) -> Result<(PathBuf, PinnedJsonlName, File)> {
+) -> Result<JsonlTempFile> {
     create_pinned_jsonl_temp_file_with(
         output_path,
         jsonl_authority,
@@ -3397,7 +3713,7 @@ fn create_base_snapshot_temp_file_under_authority(
     snapshot_path: &Path,
     jsonl_dir: &Path,
     jsonl_authority: &JsonlFamilyWriteLock,
-) -> Result<(PathBuf, PinnedJsonlName, File)> {
+) -> Result<JsonlTempFile> {
     create_pinned_jsonl_temp_file_with(
         snapshot_path,
         jsonl_authority,
@@ -3476,22 +3792,6 @@ fn apply_trusted_group_jsonl_permissions(path: &Path, file: &File) -> Result<boo
 fn apply_trusted_group_jsonl_permissions(_path: &Path, _file: &File) -> Result<bool> {
     Ok(false)
 }
-
-#[cfg(unix)]
-fn set_restrictive_jsonl_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let perms = std::fs::Permissions::from_mode(0o600);
-    if let Err(error) = fs::set_permissions(path, perms) {
-        tracing::warn!(
-            path = %path.display(),
-            error = %error,
-            "Failed to set restrictive permissions on JSONL file"
-        );
-    }
-}
-
-#[cfg(not(unix))]
-fn set_restrictive_jsonl_permissions(_path: &Path) {}
 
 /// Exact output approved by a durable export receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10284,9 +10584,12 @@ pub(crate) fn salvage_invalid_jsonl_records_under_authority(
         allow_external_jsonl,
         ..ExportConfig::default()
     };
-    let (temp_path, pinned_temp, temp_file) =
-        create_full_export_temp_file_under_authority(output_path, &export_config, jsonl_authority)?;
-    let temp_guard = TempFileGuard::new_retained(temp_path.clone());
+    let JsonlTempFile {
+        name: pinned_temp,
+        file: temp_file,
+        guard: temp_guard,
+        ..
+    } = create_full_export_temp_file_under_authority(output_path, &export_config, jsonl_authority)?;
     let mut writer = BufWriter::new(temp_file);
     let mut reader = source.reader();
     let mut line = Vec::with_capacity(4096);
@@ -10331,6 +10634,8 @@ pub(crate) fn salvage_invalid_jsonl_records_under_authority(
         .map_err(|error| BeadsError::Io(error.into_error()))?
         .sync_all()?;
 
+    let (temp_path, pinned_temp, temp_guard) =
+        retain_jsonl_temp_file(pinned_temp, temp_guard, output_path, jsonl_authority)?;
     let staged_source = pinned_temp.capture()?;
     let staged_validation = validate_jsonl_snapshot_issue_records(&staged_source)?;
     if staged_validation.invalid_count != 0 || staged_validation.record_count != valid_records {
@@ -12080,9 +12385,12 @@ fn export_to_jsonl_with_policy_expected_authority(
     );
 
     // Write to temp file for atomic rename
-    let (temp_path, pinned_temp, temp_file) =
-        create_full_export_temp_file_under_authority(output_path, config, jsonl_authority)?;
-    let temp_guard = TempFileGuard::new_retained(temp_path.clone());
+    let JsonlTempFile {
+        name: pinned_temp,
+        file: temp_file,
+        guard: temp_guard,
+        ..
+    } = create_full_export_temp_file_under_authority(output_path, config, jsonl_authority)?;
     let mut writer = BufWriter::new(temp_file);
 
     // Write JSONL and compute hash
@@ -12220,6 +12528,8 @@ fn export_to_jsonl_with_policy_expected_authority(
     let content_hash = hex_encode(&hasher.finalize());
 
     // Verify staged export integrity before replacing the live JSONL.
+    let (temp_path, pinned_temp, temp_guard) =
+        retain_jsonl_temp_file(pinned_temp, temp_guard, output_path, jsonl_authority)?;
     let staged_source = pinned_temp.capture()?;
     verify_exported_jsonl_snapshot_integrity(&staged_source, &exported_ids)?;
     if staged_source.content_sha256() != content_hash {
@@ -13859,6 +14169,7 @@ fn prepare_jsonl_temp_output(
     config: &ExportConfig,
     previous_source: &JsonlSourceSnapshot,
     suppress_history_backup: bool,
+    jsonl_authority: &JsonlFamilyWriteLock,
 ) -> Result<JsonlTempOutput> {
     if let Some(ref beads_dir) = config.beads_dir {
         validate_sync_path_with_external(output_path, beads_dir, config.allow_external_jsonl)?;
@@ -13878,11 +14189,12 @@ fn prepare_jsonl_temp_output(
     })?;
     fs::create_dir_all(parent_dir)?;
 
-    let (temp_path, temp_file) = create_jsonl_temp_file(output_path, config)?;
-    let temp_guard = TempFileGuard::new(temp_path.clone());
-    if !apply_trusted_group_jsonl_permissions(&temp_path, &temp_file)? {
-        set_restrictive_jsonl_permissions(&temp_path);
-    }
+    let JsonlTempFile {
+        path: temp_path,
+        file: temp_file,
+        guard: temp_guard,
+        ..
+    } = create_full_export_temp_file_under_authority(output_path, config, jsonl_authority)?;
 
     Ok(JsonlTempOutput {
         temp_path,
@@ -13906,6 +14218,7 @@ fn rename_jsonl_temp_output(
     mut temp_guard: TempFileGuard,
     output_path: &Path,
     config: &ExportConfig,
+    jsonl_authority: &JsonlFamilyWriteLock,
 ) -> Result<()> {
     if let Some(ref beads_dir) = config.beads_dir {
         require_safe_sync_overwrite_path(
@@ -13922,6 +14235,7 @@ fn rename_jsonl_temp_output(
         )?;
     }
 
+    jsonl_authority.verify_jsonl_authority()?;
     crate::util::durable_rename(temp_path, output_path)?;
     temp_guard.persist();
     Ok(())
@@ -14077,6 +14391,7 @@ fn try_write_existing_jsonl_replacements_atomically(
     output_path: &Path,
     config: &ExportConfig,
     source: &JsonlSourceSnapshot,
+    jsonl_authority: &JsonlFamilyWriteLock,
 ) -> Result<ExistingJsonlReplacementWrite> {
     let scan = scan_existing_jsonl_replacements(source, replacement_lines)?;
 
@@ -14101,6 +14416,7 @@ fn try_write_existing_jsonl_replacements_atomically(
         output_path,
         config,
         source,
+        jsonl_authority,
     )?;
     Ok(ExistingJsonlReplacementWrite::Written {
         content_hash,
@@ -14113,13 +14429,19 @@ fn write_existing_jsonl_replacements_atomically(
     output_path: &Path,
     config: &ExportConfig,
     source: &JsonlSourceSnapshot,
+    jsonl_authority: &JsonlFamilyWriteLock,
 ) -> Result<(String, usize)> {
     let replacement_comments = exported_comments_from_lines(replacement_lines.values())?;
     let suppress_history_backup =
         verify_exported_comment_revisions(&replacement_comments, source, false, &HashSet::new())?;
     let mut reader = source.reader();
-    let mut temp_output =
-        prepare_jsonl_temp_output(output_path, config, source, suppress_history_backup)?;
+    let mut temp_output = prepare_jsonl_temp_output(
+        output_path,
+        config,
+        source,
+        suppress_history_backup,
+        jsonl_authority,
+    )?;
     let mut hasher = Sha256::new();
     let mut seen_ids = HashSet::new();
     let mut replaced_ids = HashSet::with_capacity(replacement_lines.len());
@@ -14206,8 +14528,9 @@ fn write_existing_jsonl_replacements_atomically(
 
     let content_hash = hex_encode(&hasher.finalize());
     let staged = sync_jsonl_writer(writer)?;
+    temp_guard.release_staging_lock()?;
     verify_staged_jsonl_temp(&temp_path, &content_hash, &expected_ids)?;
-    rename_jsonl_temp_output(&temp_path, temp_guard, output_path, config)?;
+    rename_jsonl_temp_output(&temp_path, temp_guard, output_path, config, jsonl_authority)?;
     verify_published_jsonl_matches_staged(output_path, staged, &content_hash)?;
 
     Ok((content_hash, exported_count))
@@ -14219,12 +14542,18 @@ fn write_jsonl_lines_atomically(
     config: &ExportConfig,
     source: &JsonlSourceSnapshot,
     purged_ids: &HashSet<String>,
+    jsonl_authority: &JsonlFamilyWriteLock,
 ) -> Result<String> {
     let replacement_comments = exported_comments_from_lines(lines_by_id.values())?;
     let suppress_history_backup =
         verify_exported_comment_revisions(&replacement_comments, source, true, purged_ids)?;
-    let mut temp_output =
-        prepare_jsonl_temp_output(output_path, config, source, suppress_history_backup)?;
+    let mut temp_output = prepare_jsonl_temp_output(
+        output_path,
+        config,
+        source,
+        suppress_history_backup,
+        jsonl_authority,
+    )?;
     let mut hasher = Sha256::new();
 
     for line in lines_by_id.values() {
@@ -14241,10 +14570,11 @@ fn write_jsonl_lines_atomically(
 
     let content_hash = hex_encode(&hasher.finalize());
     let staged = sync_jsonl_writer(writer)?;
+    temp_guard.release_staging_lock()?;
     let expected_ids = lines_by_id.keys().cloned().collect::<Vec<_>>();
     verify_staged_jsonl_temp(&temp_path, &content_hash, &expected_ids)?;
 
-    rename_jsonl_temp_output(&temp_path, temp_guard, output_path, config)?;
+    rename_jsonl_temp_output(&temp_path, temp_guard, output_path, config, jsonl_authority)?;
     verify_published_jsonl_matches_staged(output_path, staged, &content_hash)?;
 
     Ok(content_hash)
@@ -14422,6 +14752,7 @@ fn try_existing_line_auto_flush(
         jsonl_path,
         export_config,
         source,
+        jsonl_authority,
     )?;
 
     match result {
@@ -14838,6 +15169,7 @@ fn try_incremental_auto_flush(
         export_config,
         &source,
         &storage.get_purged_ids_pending_export()?,
+        jsonl_authority,
     )?;
     jsonl_authority.verify_jsonl_authority()?;
     finalize_incremental_auto_flush(storage, &changes, Some(&content_hash), Some(jsonl_path))?;
@@ -20194,9 +20526,12 @@ where
 {
     let snapshot_path = jsonl_dir.join("beads.base.jsonl");
     authority.verify_jsonl_authority()?;
-    let (temp_path, pinned_temp, temp_file) =
-        create_base_snapshot_temp_file_under_authority(&snapshot_path, jsonl_dir, authority)?;
-    let temp_guard = TempFileGuard::new_retained(temp_path.clone());
+    let JsonlTempFile {
+        name: pinned_temp,
+        file: temp_file,
+        guard: temp_guard,
+        ..
+    } = create_base_snapshot_temp_file_under_authority(&snapshot_path, jsonl_dir, authority)?;
     let mut writer = BufWriter::new(temp_file);
 
     write_snapshot(&mut writer)?;
@@ -20205,6 +20540,8 @@ where
         .into_inner()
         .map_err(|e| BeadsError::Io(e.into_error()))?
         .sync_all()?;
+    let (temp_path, pinned_temp, temp_guard) =
+        retain_jsonl_temp_file(pinned_temp, temp_guard, &snapshot_path, authority)?;
     require_safe_sync_overwrite_path(&temp_path, jsonl_dir, false, "rename base snapshot")?;
     require_safe_sync_overwrite_path(&snapshot_path, jsonl_dir, false, "overwrite base snapshot")?;
 
@@ -21198,26 +21535,38 @@ mod tests {
         };
         let database = PathBuf::from(database);
         let output = database.with_file_name("issues.jsonl");
-        let (temp_path, file) = create_jsonl_temp_file(&output, &ExportConfig::default()).unwrap();
+        let authority = blocking_jsonl_family_write_lock_with_timeout(&output, None).unwrap();
+        let staged = create_full_export_temp_file_under_authority(
+            &output,
+            &ExportConfig::default(),
+            &authority,
+        )
+        .unwrap();
+        let temp_path = &staged.path;
+        let file = &staged.file;
         assert_eq!(
             file.metadata().unwrap().permissions().mode() & 0o7777,
             0o660
         );
         let outside = TempDir::new().unwrap();
-        let (_, private) = create_jsonl_temp_file(
-            &outside.path().join("issues.jsonl"),
+        let outside_output = outside.path().join("issues.jsonl");
+        let outside_authority =
+            blocking_jsonl_family_write_lock_with_timeout(&outside_output, None).unwrap();
+        let private = create_full_export_temp_file_under_authority(
+            &outside_output,
             &ExportConfig::default(),
+            &outside_authority,
         )
         .unwrap();
         assert_eq!(
-            private.metadata().unwrap().permissions().mode() & 0o7777,
+            private.file.metadata().unwrap().permissions().mode() & 0o7777,
             0o600
         );
         let alias = output.with_extension("alias");
-        symlink(&temp_path, &alias).unwrap();
-        assert!(apply_trusted_group_jsonl_permissions(&alias, &file).is_err());
-        fs::hard_link(&temp_path, output.with_extension("hardlink")).unwrap();
-        assert!(apply_trusted_group_jsonl_permissions(&temp_path, &file).is_err());
+        symlink(temp_path, &alias).unwrap();
+        assert!(apply_trusted_group_jsonl_permissions(&alias, file).is_err());
+        fs::hard_link(temp_path, output.with_extension("hardlink")).unwrap();
+        assert!(apply_trusted_group_jsonl_permissions(temp_path, file).is_err());
     }
 
     fn make_test_issue(id: &str, title: &str) -> Issue {
@@ -25278,6 +25627,241 @@ mod tests {
         assert!(output_path.exists());
     }
 
+    #[cfg(unix)]
+    fn assert_no_jsonl_staging_files(output: &Path) {
+        for entry in fs::read_dir(output.parent().unwrap()).unwrap() {
+            let entry = entry.unwrap();
+            assert!(
+                !is_jsonl_staging_name_for_target(&entry.file_name(), output.file_name().unwrap()),
+                "unexpected disposable stage: {}",
+                entry.path().display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jsonl_staging_postcreate_failure_cleans_owned_file() {
+        for leaf in ["issues.jsonl", "beads.base.jsonl"] {
+            let temp = TempDir::new().unwrap();
+            let output = temp.path().join(leaf);
+            fs::write(&output, b"previous generation").unwrap();
+            let authority = blocking_jsonl_family_write_lock_with_timeout(&output, None).unwrap();
+            for _ in 0..2 {
+                let error = create_pinned_jsonl_temp_file_with(
+                    &output,
+                    &authority,
+                    |_| Ok(()),
+                    |phase| {
+                        if phase == ConditionalPublicationHookPhase::PostCreate {
+                            assert!(jsonl_staging_path_for_attempt(&output, 0).is_file());
+                            return Err(BeadsError::Io(io::Error::other("injected setup failure")));
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("injected setup failure"));
+                assert_eq!(fs::read(&output).unwrap(), b"previous generation");
+                assert_no_jsonl_staging_files(&output);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jsonl_staging_base_write_failure_cleans_partial_file_and_allows_retry() {
+        let temp = TempDir::new().unwrap();
+        let output = temp.path().join("beads.base.jsonl");
+        fs::write(&output, b"previous snapshot").unwrap();
+        let error = write_base_snapshot_atomically(temp.path(), |writer| {
+            writer.write_all(b"partial snapshot")?;
+            writer.flush()?;
+            Err(BeadsError::Io(io::Error::other("injected write failure")))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("injected write failure"));
+        assert_eq!(fs::read(&output).unwrap(), b"previous snapshot");
+        assert_no_jsonl_staging_files(&output);
+        assert!(!export_temp_path(&output).exists());
+
+        save_base_snapshot(&HashMap::<String, Issue>::new(), temp.path()).unwrap();
+        assert!(fs::read(&output).unwrap().is_empty());
+        assert_no_jsonl_staging_files(&output);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jsonl_staging_salvage_noop_and_refusal_leave_no_temp() {
+        let temp = TempDir::new().unwrap();
+        let output = temp.path().join("issues.jsonl");
+        let issue = make_test_issue("bd-clean-salvage", "Already valid");
+        let valid = format!("{}\n", serde_json::to_string(&issue).unwrap());
+        for (bytes, invalid) in [
+            (valid.as_bytes(), false),
+            (b"invalid JSON\n".as_slice(), true),
+        ] {
+            fs::write(&output, bytes).unwrap();
+            let authority = blocking_jsonl_family_write_lock_with_timeout(&output, None).unwrap();
+            let source = authority.capture_target().unwrap();
+            let result = salvage_invalid_jsonl_records_under_authority(
+                &source,
+                &output,
+                temp.path(),
+                false,
+                &authority,
+            );
+            if invalid {
+                assert!(result.is_err());
+            } else {
+                assert!(result.unwrap().is_none());
+            }
+            assert_eq!(fs::read(&output).unwrap(), bytes);
+            assert_no_jsonl_staging_files(&output);
+            assert!(!export_temp_path(&output).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jsonl_staging_guard_preserves_substituted_leaf_and_parent() {
+        for replace_parent in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let parent = temp.path().join("live");
+            fs::create_dir(&parent).unwrap();
+            let output = parent.join("issues.jsonl");
+            let authority = blocking_jsonl_family_write_lock_with_timeout(&output, None).unwrap();
+            let mut staged = create_full_export_temp_file_under_authority(
+                &output,
+                &ExportConfig::default(),
+                &authority,
+            )
+            .unwrap();
+            staged.file.write_all(b"owned candidate").unwrap();
+            let substituted = staged.path.clone();
+            let original = if replace_parent {
+                let retained = temp.path().join("retained");
+                fs::rename(&parent, &retained).unwrap();
+                fs::create_dir(&parent).unwrap();
+                retained.join(staged.path.file_name().unwrap())
+            } else {
+                let retained = parent.join("retained-candidate");
+                fs::rename(&staged.path, &retained).unwrap();
+                retained
+            };
+            fs::write(&substituted, b"foreign replacement").unwrap();
+            drop(staged);
+            assert_eq!(fs::read(&substituted).unwrap(), b"foreign replacement");
+            assert_eq!(fs::read(&original).unwrap(), b"owned candidate");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jsonl_staging_promotion_fsync_failure_preserves_candidate_and_live_output() {
+        let temp = TempDir::new().unwrap();
+        let output = temp.path().join("issues.jsonl");
+        fs::write(&output, b"previous generation").unwrap();
+        let authority = blocking_jsonl_family_write_lock_with_timeout(&output, None).unwrap();
+        let JsonlTempFile {
+            path,
+            name,
+            mut file,
+            guard,
+        } = create_full_export_temp_file_under_authority(
+            &output,
+            &ExportConfig::default(),
+            &authority,
+        )
+        .unwrap();
+        file.write_all(b"candidate").unwrap();
+        file.sync_all().unwrap();
+        let error = retain_jsonl_temp_file_with(name, guard, &output, &authority, |_| {
+            Err(io::Error::other("injected promotion fsync failure"))
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected promotion fsync failure")
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"previous generation");
+        assert!(!path.exists());
+        let recovery = export_temp_path(&output);
+        assert_eq!(fs::read(&recovery).unwrap(), b"candidate");
+        assert_eq!(cleanup_jsonl_staging_files(&authority).unwrap(), 0);
+        assert_eq!(fs::read(&recovery).unwrap(), b"candidate");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jsonl_staging_cannot_receive_a_displaced_generation_even_for_another_target() {
+        let temp = TempDir::new().unwrap();
+        for (index, target) in ["issues.jsonl", "beads.base.jsonl"].into_iter().enumerate() {
+            let output = temp.path().join(target);
+            let staged = jsonl_staging_path_for_attempt(
+                &temp.path().join("issues.jsonl"),
+                u32::try_from(index).unwrap(),
+            );
+            fs::write(&output, b"previous generation").unwrap();
+            fs::write(&staged, b"unpromoted candidate").unwrap();
+            let error = publish_staged_file_conditionally(&staged, &output).unwrap_err();
+            assert!(error.to_string().contains("must be durably promoted"));
+            assert_eq!(fs::read(&output).unwrap(), b"previous generation");
+            assert_eq!(fs::read(&staged).unwrap(), b"unpromoted candidate");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jsonl_staging_namespace_cannot_be_used_as_an_export_destination() {
+        let temp = TempDir::new().unwrap();
+        let staged = jsonl_staging_path_for_attempt(&temp.path().join("issues.jsonl"), 0);
+        for exists in [false, true] {
+            if exists {
+                fs::write(&staged, b"reserved name").unwrap();
+            }
+            let error = blocking_jsonl_family_write_lock_with_timeout(&staged, None).unwrap_err();
+            assert!(error.to_string().contains("reserved"));
+            assert_eq!(staged.exists(), exists);
+            if exists {
+                assert_eq!(fs::read(&staged).unwrap(), b"reserved name");
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn jsonl_staging_promotion_supports_no_clobber_hardlink_fallback() {
+        let temp = TempDir::new().unwrap();
+        let output = temp.path().join("issues.jsonl");
+        let recovery = export_temp_path(&output);
+        fs::write(&recovery, b"existing recovery").unwrap();
+        let authority = blocking_jsonl_family_write_lock_with_timeout(&output, None).unwrap();
+        let JsonlTempFile {
+            path,
+            name,
+            mut file,
+            guard,
+        } = create_full_export_temp_file_under_authority(
+            &output,
+            &ExportConfig::default(),
+            &authority,
+        )
+        .unwrap();
+        file.write_all(b"new candidate").unwrap();
+        file.sync_all().unwrap();
+        FORCE_FLAGGED_RENAME_UNSUPPORTED.with(|flag| flag.set(true));
+        let result = retain_jsonl_temp_file(name, guard, &output, &authority);
+        FORCE_FLAGGED_RENAME_UNSUPPORTED.with(|flag| flag.set(false));
+        let (promoted, _, _) = result.unwrap();
+        assert!(!path.exists());
+        assert!(!output.exists());
+        assert_eq!(fs::read(&recovery).unwrap(), b"existing recovery");
+        assert_eq!(fs::read(&promoted).unwrap(), b"new candidate");
+        assert_eq!(cleanup_jsonl_staging_files(&authority).unwrap(), 0);
+    }
+
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
     fn jsonl_exchange_preflight_verifies_real_exchange_and_explicit_unsupported() {
@@ -25354,7 +25938,7 @@ mod tests {
             );
             assert_eq!(name.capture().unwrap().state_witness(), before);
             assert_eq!(stage_name.capture().unwrap().state_witness(), stage_before);
-            assert!(export_temp_path_for_attempt(&output, 2).is_file());
+            assert!(jsonl_staging_path_for_attempt(&output, 1).is_file());
         }
     }
 
@@ -25395,7 +25979,7 @@ mod tests {
             b"original"
         );
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
-        assert!(export_temp_path(&retained.join("issues.jsonl")).is_file());
+        assert!(jsonl_staging_path_for_attempt(&retained.join("issues.jsonl"), 0).is_file());
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -25610,7 +26194,7 @@ mod tests {
         let displaced_parent = temp.path().join("pinned-original");
         fs::create_dir(&live_parent).unwrap();
         let output_path = live_parent.join("issues.jsonl");
-        let temp_path = export_temp_path(&output_path);
+        let temp_path = jsonl_staging_path_for_attempt(&output_path, 0);
         let authority = blocking_jsonl_family_write_lock_with_timeout(&output_path, None).unwrap();
 
         let result = create_pinned_jsonl_temp_file_with(
@@ -25618,11 +26202,12 @@ mod tests {
             &authority,
             |_| Ok(()),
             |phase| {
-                assert_eq!(phase, ConditionalPublicationHookPhase::PreCreate);
-                fs::rename(&live_parent, &displaced_parent)?;
-                fs::create_dir(&live_parent)?;
-                fs::write(&output_path, b"{\"id\":\"attacker-target\"}\n")?;
-                fs::write(&temp_path, b"{\"id\":\"attacker-temp\"}\n")?;
+                if phase == ConditionalPublicationHookPhase::PreCreate {
+                    fs::rename(&live_parent, &displaced_parent)?;
+                    fs::create_dir(&live_parent)?;
+                    fs::write(&output_path, b"{\"id\":\"attacker-target\"}\n")?;
+                    fs::write(&temp_path, b"{\"id\":\"attacker-temp\"}\n")?;
+                }
                 Ok(())
             },
         );
@@ -38913,12 +39498,14 @@ transitions:
             write_additive_issues(&path, std::slice::from_ref(&original));
             let source = capture_jsonl_source_snapshot(&path).unwrap();
             let line = serde_json::to_string(&removed).unwrap();
+            let authority = blocking_jsonl_family_write_lock_with_timeout(&path, None).unwrap();
             if existing_line {
                 write_existing_jsonl_replacements_atomically(
                     &HashMap::from([(removed.id.clone(), line)]),
                     &path,
                     &config,
                     &source,
+                    &authority,
                 )
                 .unwrap();
             } else {
@@ -38928,6 +39515,7 @@ transitions:
                     &config,
                     &source,
                     &HashSet::new(),
+                    &authority,
                 )
                 .unwrap();
             }
@@ -38944,11 +39532,13 @@ transitions:
         }
         let source = capture_jsonl_source_snapshot(&path).unwrap();
         removed.title = "Nonprivate scalar update".to_string();
+        let authority = blocking_jsonl_family_write_lock_with_timeout(&path, None).unwrap();
         write_existing_jsonl_replacements_atomically(
             &HashMap::from([(removed.id.clone(), serde_json::to_string(&removed).unwrap())]),
             &path,
             &config,
             &source,
+            &authority,
         )
         .unwrap();
         let backups = history::list_backups(&beads_dir.join(".br_history"), None).unwrap();

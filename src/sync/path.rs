@@ -25,6 +25,7 @@
 //! | `.beads/*.jsonl` | `JSONL` export files |
 //! | `.beads/*.jsonl.tmp` | Temp files for atomic writes |
 //! | `.beads/*.jsonl.<pid>.tmp` | PID-scoped temp files for atomic writes |
+//! | `.beads/*.jsonl.br-stage.<pid>.<attempt>.tmp` | Disposable Unix export stages |
 //! | `.beads/.manifest.json` | Export manifest |
 //! | `.beads/metadata.json` | Workspace metadata |
 //!
@@ -125,7 +126,7 @@ pub const ALLOWED_EXTENSIONS: &[&str] = &[
     "db-fsqlite-ns-gate", // fsqlite multi-process namespace gate
     "db-fsqlite-ns-use",  // fsqlite multi-process namespace use-count
     "jsonl",              // JSONL export
-    "jsonl.tmp",          // Atomic write temp files (plus pid-scoped .jsonl.<pid>.tmp)
+    "jsonl.tmp",          // Other temp shapes are checked by is_allowed_jsonl_temp_name
 ];
 
 /// Files explicitly allowed by exact name within `.beads/`.
@@ -170,7 +171,7 @@ impl PathValidation {
                 beads_dir.display()
             )),
             Self::DisallowedExtension { path, extension } => Some(format!(
-                "Path '{}' has disallowed extension '{}' (allowed: {:?}, plus pid-scoped '*.jsonl.<pid>.tmp')",
+                "Path '{}' has disallowed extension '{}' (allowed: {:?}, plus '*.jsonl.<pid>.tmp' and '*.jsonl.br-stage.<pid>.<attempt>.tmp')",
                 path.display(),
                 extension,
                 ALLOWED_EXTENSIONS
@@ -729,6 +730,13 @@ fn is_allowed_jsonl_temp_name(file_name: &str) -> bool {
         return true;
     }
 
+    if let Some((base, suffix)) = file_name.rsplit_once(".jsonl")
+        && !base.is_empty()
+        && is_jsonl_staging_suffix(suffix)
+    {
+        return true;
+    }
+
     let Some(prefix) = file_name.strip_suffix(".tmp") else {
         return false;
     };
@@ -737,6 +745,31 @@ fn is_allowed_jsonl_temp_name(file_name: &str) -> bool {
     };
 
     !base.is_empty() && !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Recognizes the disposable staging suffix appended to an exact target leaf.
+///
+/// Cleanup callers must first match the complete target name without lossy
+/// conversion. A valid suffix alone never authorizes removal of a file.
+#[must_use]
+pub(super) fn is_jsonl_staging_suffix(suffix: &str) -> bool {
+    let Some(fields) = suffix
+        .strip_prefix(".br-stage.")
+        .and_then(|value| value.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((pid, attempt)) = fields.split_once('.') else {
+        return false;
+    };
+    let canonical_u32 = |value: &str| {
+        !value.is_empty()
+            && (value.len() == 1 || !value.starts_with('0'))
+            && value.bytes().all(|byte| byte.is_ascii_digit())
+            && value.parse::<u32>().is_ok()
+    };
+
+    canonical_u32(pid) && pid != "0" && canonical_u32(attempt)
 }
 
 /// Validates a path and returns an error if it's not allowed.
@@ -3710,6 +3743,104 @@ mod tests {
         assert!(
             result.is_allowed(),
             "PID-scoped temp JSONL files should be allowed"
+        );
+    }
+
+    #[test]
+    fn test_jsonl_staging_suffix_requires_canonical_bounded_numbers() {
+        for suffix in [
+            ".br-stage.1.0.tmp",
+            ".br-stage.123.64.tmp",
+            ".br-stage.4294967295.4294967295.tmp",
+        ] {
+            assert!(is_jsonl_staging_suffix(suffix), "rejected {suffix:?}");
+        }
+
+        for suffix in [
+            "",
+            ".br-stage.1.tmp",
+            ".br-stage.0.0.tmp",
+            ".br-stage.01.0.tmp",
+            ".br-stage.1.00.tmp",
+            ".br-stage.+1.0.tmp",
+            ".br-stage.-1.0.tmp",
+            ".br-stage.1.+0.tmp",
+            ".br-stage.1.-1.tmp",
+            ".br-stage..0.tmp",
+            ".br-stage.1..tmp",
+            ".br-stage.1.0.1.tmp",
+            ".br-stage.4294967296.0.tmp",
+            ".br-stage.1.4294967296.tmp",
+            ".br-stage.١.0.tmp",
+            ".br-stage.1. 0.tmp",
+            ".br-stage.1.0.tmp\n",
+            ".br-stage.1.0.TMP",
+            ".br-stage.1.0.tmp.bak",
+            ".br-stage.1.0.tmp/child",
+            "prefix.br-stage.1.0.tmp",
+        ] {
+            assert!(!is_jsonl_staging_suffix(suffix), "accepted {suffix:?}");
+        }
+    }
+
+    #[test]
+    fn test_allowed_jsonl_staging_temp_file() {
+        let (_temp, beads_dir) = setup_test_beads_dir();
+        for target_name in ["issues.jsonl", "beads.base.jsonl", "custom.export.jsonl"] {
+            let target = beads_dir.join(target_name);
+            let staged = beads_dir.join(format!("{target_name}.br-stage.123.0.tmp"));
+            let result = validate_temp_file_path(&staged, &target, &beads_dir, false);
+            assert!(
+                result.is_ok(),
+                "disposable staging name for {target_name} was rejected: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_staging_allowlist_requires_nonempty_jsonl_target() {
+        for name in [
+            ".jsonl.br-stage.1.0.tmp",
+            "issues.txt.br-stage.1.0.tmp",
+            "issues.br-stage.1.0.tmp",
+            "issues.jsonl.bak.br-stage.1.0.tmp",
+            "issues.jsonl.br-stage.0.0.tmp",
+            "issues.jsonl.br-stage.1.00.tmp",
+            "issues.jsonl.br-stage.1.4294967296.tmp",
+        ] {
+            assert!(
+                matches!(
+                    validate_extension_and_name(Path::new(name)),
+                    PathValidation::DisallowedExtension { .. }
+                ),
+                "staging allowlist accepted {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_jsonl_staging_names_preserve_path_confinement() {
+        let (temp, beads_dir) = setup_test_beads_dir();
+        let external = temp.path().join("external");
+        let git_dir = temp.path().join(".git");
+        std::fs::create_dir(&external).unwrap();
+        std::fs::create_dir(&git_dir).unwrap();
+        let external_target = external.join("issues.jsonl");
+        let external_stage = external.join("issues.jsonl.br-stage.123.0.tmp");
+        assert!(
+            validate_temp_file_path(&external_stage, &external_target, &beads_dir, false).is_err()
+        );
+        assert!(
+            validate_temp_file_path(&external_stage, &external_target, &beads_dir, true).is_ok()
+        );
+        assert!(
+            validate_temp_file_path(
+                &git_dir.join("issues.jsonl.br-stage.123.0.tmp"),
+                &git_dir.join("issues.jsonl"),
+                &beads_dir,
+                true,
+            )
+            .is_err()
         );
     }
 

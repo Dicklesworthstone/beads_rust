@@ -1998,6 +1998,315 @@ fn stale_temp_file_handled_gracefully() {
     artifacts.save();
 }
 
+/// Subprocess fixture for the cleanup regression below. This deliberately
+/// builds the documented staging state instead of adding a crash switch to
+/// production code; the parent then terminates a real lock-owning process.
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess fixture invoked by managed_export_staging_recovers_after_sigkill"]
+fn managed_export_staging_child() {
+    use beads_rust::sync::blocking_jsonl_family_write_lock_with_timeout;
+    use rustix::fs::{FlockOperation, flock};
+    use std::io::{Read, Write};
+
+    let Some(target) = std::env::var_os("BR_TEST_632_EXPORT_TARGET") else {
+        return;
+    };
+    let target = PathBuf::from(target);
+    let ready = PathBuf::from(std::env::var_os("BR_TEST_632_READY_PATH").expect("ready path"));
+    let _authority = blocking_jsonl_family_write_lock_with_timeout(&target, Some(5_000))
+        .expect("child holds JSONL publication authority");
+    let staged_name = format!(
+        "{}.br-stage.{}.0.tmp",
+        target.file_name().unwrap().to_str().unwrap(),
+        std::process::id()
+    );
+    let staged_path = target.with_file_name(&staged_name);
+    let mut staged = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&staged_path)
+        .expect("create child-owned staging file");
+    flock(&staged, FlockOperation::NonBlockingLockExclusive).expect("lock child staging file");
+    staged
+        .write_all(b"{\"id\":\"interrupted\",\"title\":")
+        .expect("write interrupted candidate");
+    staged.sync_all().expect("sync interrupted candidate");
+    let pending_ready = ready.with_extension("pending");
+    fs::write(&pending_ready, staged_name).expect("write readiness witness");
+    fs::rename(pending_ready, ready).expect("announce locked staging file");
+
+    // The parent retains the pipe's write end. There is no timed guess about
+    // when the candidate exists: readiness is announced only after both locks.
+    let mut release = [0_u8; 1];
+    let _ = std::io::stdin().read_exact(&mut release);
+}
+
+/// A killed process releases authority and staging locks even though no Rust
+/// destructor runs. The next ordinary writer may reclaim only the precisely
+/// identified disposable namespace, leaving recovery and foreign files alone.
+#[cfg(unix)]
+#[test]
+fn managed_export_staging_recovers_after_sigkill() {
+    use beads_rust::error::BeadsError;
+    use beads_rust::sync::{blocking_jsonl_family_write_lock_with_timeout, save_base_snapshot};
+    use rustix::fs::{FlockOperation, flock};
+    use std::collections::HashMap;
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::Instant;
+
+    struct ChildGuard(std::process::Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut storage = SqliteStorage::open_memory().unwrap();
+    let issue = create_test_issue("test-632", "Published after interrupted export");
+    storage.create_issue(&issue, "tester").unwrap();
+    let issues = HashMap::from([(issue.id.clone(), issue.clone())]);
+
+    for target_leaf in ["issues.jsonl", "beads.base.jsonl"] {
+        let temp = TempDir::new().unwrap();
+        let beads_dir = temp.path().join(".beads");
+        fs::create_dir(&beads_dir).unwrap();
+        let target = beads_dir.join(target_leaf);
+        let mut previous = issue.clone();
+        previous.title = "Previous durable generation".to_string();
+        let previous_bytes = format!("{}\n", serde_json::to_string(&previous).unwrap());
+        fs::write(&target, &previous_bytes).unwrap();
+        let ready_path = temp.path().join("stage-child.ready");
+
+        let mut command = StdCommand::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "managed_export_staging_child",
+            "--ignored",
+            "--nocapture",
+        ]);
+        clear_inherited_br_env(&mut command);
+        command
+            .env("BR_TEST_632_EXPORT_TARGET", &target)
+            .env("BR_TEST_632_READY_PATH", &ready_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        let mut child = ChildGuard(command.spawn().expect("spawn staging fixture"));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready_path.is_file() {
+            let status = child.0.try_wait().expect("poll staging fixture");
+            assert!(status.is_none(), "staging fixture exited early: {status:?}");
+            assert!(Instant::now() < deadline, "staging fixture was not ready");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let staged_name = fs::read_to_string(&ready_path).unwrap();
+        let killed_stage = beads_dir.join(staged_name);
+        let interrupted_bytes = fs::read(&killed_stage).unwrap();
+        assert!(!interrupted_bytes.is_empty());
+        let contention = blocking_jsonl_family_write_lock_with_timeout(&target, Some(20))
+            .expect_err("a live exporter must retain its publication authority");
+        assert!(matches!(contention, BeadsError::WriteLockTimeout { .. }));
+        assert_eq!(fs::read(&target).unwrap(), previous_bytes.as_bytes());
+        assert_eq!(fs::read(&killed_stage).unwrap(), interrupted_bytes);
+
+        child
+            .0
+            .kill()
+            .expect("kill the lock-owning staging fixture");
+        let reap_deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().expect("reap killed staging fixture") {
+                break status;
+            }
+            assert!(
+                Instant::now() < reap_deadline,
+                "killed staging fixture did not exit"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(killed_stage.exists(), "SIGKILL must bypass file cleanup");
+
+        let pid = std::process::id();
+        let locked_path = beads_dir.join(format!("{target_leaf}.br-stage.{pid}.1.tmp"));
+        let locked = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&locked_path)
+            .unwrap();
+        fs::write(&locked_path, b"still owned by a live writer").unwrap();
+        flock(&locked, FlockOperation::NonBlockingLockExclusive).unwrap();
+
+        let stem = target_leaf.strip_suffix(".jsonl").unwrap();
+        let preserved_names = [
+            format!("{target_leaf}.12345.tmp"),
+            format!("{target_leaf}.1234501.tmp"),
+            format!("{stem}.txt.br-stage.12345.0.tmp"),
+            format!("{target_leaf}.br-stage.012345.0.tmp"),
+            format!("{target_leaf}.br-stage.12345.01.tmp"),
+            format!("{target_leaf}.br-stage.invalid.0.tmp"),
+            format!("{target_leaf}.br-stage.12345.tmp"),
+            format!("{target_leaf}.br-stage.12345.0.tmp.extra"),
+            format!("{target_leaf}.br-stage.4294967296.0.tmp"),
+            format!("{target_leaf}.br-stage.12345.4294967296.tmp"),
+            "unrelated.tmp".to_string(),
+        ];
+        for name in &preserved_names {
+            fs::write(
+                beads_dir.join(name),
+                b"preserve ambiguous or unrelated bytes",
+            )
+            .unwrap();
+        }
+        let protected = temp.path().join("protected.jsonl");
+        fs::write(&protected, b"outside target must remain untouched").unwrap();
+        let symlink_path = beads_dir.join(format!("{target_leaf}.br-stage.{pid}.2.tmp"));
+        symlink(&protected, &symlink_path).unwrap();
+        let hardlink_path = beads_dir.join(format!("{target_leaf}.br-stage.{pid}.3.tmp"));
+        fs::hard_link(&protected, &hardlink_path).unwrap();
+        let directory_path = beads_dir.join(format!("{target_leaf}.br-stage.{pid}.4.tmp"));
+        fs::create_dir(&directory_path).unwrap();
+        fs::write(directory_path.join("sentinel"), b"directory contents").unwrap();
+
+        let publish = || {
+            if target_leaf == "issues.jsonl" {
+                let config = ExportConfig {
+                    force: true,
+                    beads_dir: Some(beads_dir.clone()),
+                    ..Default::default()
+                };
+                export_to_jsonl(&storage, &target, &config).unwrap();
+            } else {
+                save_base_snapshot(&issues, &beads_dir).unwrap();
+            }
+        };
+        publish();
+
+        assert!(
+            !killed_stage.exists(),
+            "next writer must reclaim killed stage"
+        );
+        assert_eq!(
+            fs::read(&locked_path).unwrap(),
+            b"still owned by a live writer",
+            "a locked staging inode must survive cleanup"
+        );
+        for name in &preserved_names {
+            assert_eq!(
+                fs::read(beads_dir.join(name)).unwrap(),
+                b"preserve ambiguous or unrelated bytes",
+                "cleanup must preserve {name}"
+            );
+        }
+        assert_eq!(fs::read_link(&symlink_path).unwrap(), protected);
+        assert_eq!(
+            fs::read(&hardlink_path).unwrap(),
+            b"outside target must remain untouched"
+        );
+        assert_eq!(
+            fs::read(&protected).unwrap(),
+            b"outside target must remain untouched"
+        );
+        assert_eq!(
+            fs::read(directory_path.join("sentinel")).unwrap(),
+            b"directory contents"
+        );
+        let published: Issue =
+            serde_json::from_str(fs::read_to_string(&target).unwrap().trim()).unwrap();
+        assert_eq!(published.id, issue.id);
+        assert_eq!(published.title, issue.title);
+
+        drop(locked);
+        publish();
+        assert!(
+            !locked_path.exists(),
+            "releasing the inode lock permits a later writer to reclaim the stage"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_export_staging_cleanup_reaches_incremental_auto_flush() {
+    use beads_rust::storage::IssueUpdate;
+    use beads_rust::sync::auto_flush;
+    use beads_rust::sync::history::HistoryConfig;
+
+    let temp = TempDir::new().unwrap();
+    let beads_dir = temp.path().join(".beads");
+    fs::create_dir(&beads_dir).unwrap();
+    let target = beads_dir.join("issues.jsonl");
+    let mut storage = SqliteStorage::open_memory().unwrap();
+    let issue = create_test_issue("test-632-incremental", "Before incremental update");
+    storage.create_issue(&issue, "tester").unwrap();
+    let flush = |storage: &mut SqliteStorage| {
+        auto_flush(
+            storage,
+            &beads_dir,
+            &target,
+            false,
+            None,
+            HistoryConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    assert!(flush(&mut storage).flushed);
+    assert!(storage.get_dirty_issue_ids().unwrap().is_empty());
+    let original_bytes = fs::read(&target).unwrap();
+
+    // Neither a dead PID guess nor a file-age threshold authorizes cleanup:
+    // these unlocked names explicitly identify disposable staging artifacts.
+    let empty_stage = beads_dir.join("issues.jsonl.br-stage.12345.0.tmp");
+    let complete_stage = beads_dir.join("issues.jsonl.br-stage.12345.1.tmp");
+    let recovery = beads_dir.join("issues.jsonl.12345.tmp");
+    fs::write(&empty_stage, b"").unwrap();
+    fs::write(&complete_stage, &original_bytes).unwrap();
+    fs::write(&recovery, &original_bytes).unwrap();
+
+    // A clean no-op allocates nothing and leaves maintenance to the next
+    // actual writer. It must not change the already-published generation.
+    assert!(!flush(&mut storage).flushed);
+    assert_eq!(fs::read(&target).unwrap(), original_bytes);
+    assert!(empty_stage.exists());
+    assert!(complete_stage.exists());
+
+    storage
+        .update_issue(
+            &issue.id,
+            &IssueUpdate {
+                title: Some("After incremental update".to_string()),
+                ..Default::default()
+            },
+            "tester",
+        )
+        .unwrap();
+    assert_eq!(
+        storage.get_metadata("needs_flush").unwrap().as_deref(),
+        Some("false"),
+        "the fixture must take the ordinary incremental export path"
+    );
+    let result = flush(&mut storage);
+    assert!(result.flushed);
+    assert_eq!(result.exported_count, 1);
+    assert!(storage.get_dirty_issue_ids().unwrap().is_empty());
+    assert!(!empty_stage.exists());
+    assert!(!complete_stage.exists());
+    assert_eq!(fs::read(&recovery).unwrap(), original_bytes);
+    assert_eq!(jsonl_export_temp_files(&beads_dir), vec![recovery]);
+    let published: Issue =
+        serde_json::from_str(fs::read_to_string(&target).unwrap().trim()).unwrap();
+    assert_eq!(published.id, issue.id);
+    assert_eq!(published.title, "After incremental update");
+}
+
 /// Test: Export with empty database produces empty JSONL (not preserved stale data).
 #[test]
 fn export_empty_db_produces_empty_jsonl() {

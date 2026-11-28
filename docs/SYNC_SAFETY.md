@@ -970,6 +970,53 @@ This incident motivated every design decision in `br`'s safety model.
 | **Checked publication and transactions** | JSONL/base/manifest publication uses checked temporary replacement; database mutations use transactions and operation-specific rollback | Prevents partial publication and partial database mutation |
 | **Safety guards** | Empty DB and stale DB guards require `--force` to override | Makes destructive operations explicit and intentional |
 
+### Temporary files after interrupted exports
+
+On Unix, exports write disposable data beside the destination using
+`<target>.br-stage.<pid>.<attempt>.tmp`, for example
+`issues.jsonl.br-stage.123.0.tmp` or `beads.base.jsonl.br-stage.123.0.tmp`.
+The prefix includes the complete destination filename, so exports to different
+targets do not share a cleanup namespace. The numeric fields use canonical
+decimal spelling: a positive process ID and a nonnegative attempt, each within
+the `u32` range. The `.br-stage.<pid>.<attempt>.tmp` suffix is reserved for
+disposable artifacts; Unix publication refuses a destination with that suffix.
+
+Ordinary write failures and successful no-op paths attempt to remove their
+exact owned staging file. A forced process termination cannot run that cleanup.
+The next export that allocates a stage for the same target attempts to reclaim
+leftover stages while holding that target's write authority. It also requires
+a nonblocking exclusive lock on the candidate file and verifies its identity
+through the retained parent directory. Cleanup skips symlinks, directories,
+multiply linked files, locked files, malformed names, and entries whose
+ownership cannot be established. These ownership or lock uncertainties leave
+the file untouched. If removal succeeds but the subsequent directory sync
+fails, removal durability is uncertain and the file may reappear after a
+system crash. Age or a dead-looking PID alone never authorizes deletion.
+Read-only commands do not perform this export cleanup.
+
+A complete candidate can become recovery evidence. Full exports, base
+snapshots, and JSONL salvage therefore move a synced candidate to a retained
+numeric name such as `issues.jsonl.<number>.tmp` before retention-sensitive
+validation or conditional publication. The move does not replace an existing
+file, and the parent directory is synced before publication can exchange the
+old live generation into that name. A failed durable transition prevents
+publication. Incremental exports use a plain rename, which cannot leave the
+old live generation at the disposable staging name.
+
+On filesystems that reject flagged renames, promotion can use a no-clobber
+hard link followed by removal of the staging name. An interruption between
+those operations can leave both names linked to the same candidate. Automatic
+cleanup skips that multiply linked inode, preserving both names for inspection.
+
+Automatic export cleanup never removes legacy numeric temporary files or
+promoted recovery candidates. They can contain a rejected candidate or a
+displaced generation needed to inspect a publication failure, even when the
+writer has exited. Existing accumulated numeric files therefore still require
+inspection; this change does not classify them as garbage. Windows uses the
+existing numeric names and conservative retention on errors. The Unix stage
+reaper and exact owned-file cleanup are unavailable there because the current
+implementation lacks exact handle-relative removal.
+
 ### Shared filesystems and JSONL exchange
 
 Before replacing an existing JSONL generation on Linux or macOS, publication
@@ -977,8 +1024,10 @@ tests exchange-rename behavior on two disposable files created through the
 already-retained parent directory handle. Some shared mounts, including the
 observed Docker Desktop macOS bind mount, report a successful exchange while
 performing an ordinary replacement. That behavior now causes an early refusal:
-the output and staged candidate remain unchanged, and remaining probes are
-retained beside the output using the existing temporary-file naming scheme.
+the output and publication candidate remain unchanged, and remaining probes
+are retained beside the output for that failed operation. Unix probes use the
+disposable staging namespace above and can be reclaimed by a later export;
+they never contain a published JSONL generation.
 Use the native host filesystem or a native Linux volume for publication on
 affected installations.
 
