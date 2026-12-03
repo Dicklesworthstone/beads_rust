@@ -24342,7 +24342,7 @@ impl SqliteStorage {
 fn is_import_comment_id_collision(error: &FrankenError) -> bool {
     matches!(
         error,
-        FrankenError::PrimaryKeyViolation | FrankenError::UniqueViolation { .. }
+        FrankenError::PrimaryKeyViolation { .. } | FrankenError::UniqueViolation { .. }
     ) || matches!(
         error,
         FrankenError::Internal(message)

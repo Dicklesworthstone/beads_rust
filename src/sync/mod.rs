@@ -18269,7 +18269,7 @@ fn insert_new_import_issue(storage: &SqliteStorage, issue: &Issue) -> Result<boo
     match storage.insert_new_issue_for_import_in_tx(issue) {
         Ok(_) => Ok(true),
         Err(BeadsError::Database(
-            fsqlite_error::FrankenError::PrimaryKeyViolation
+            fsqlite_error::FrankenError::PrimaryKeyViolation { .. }
             | fsqlite_error::FrankenError::UniqueViolation { .. },
         )) => {
             tracing::debug!(
