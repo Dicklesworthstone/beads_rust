@@ -5487,11 +5487,31 @@ fn explicit_database_file_source(cli: &CliOverrides) -> Option<&'static str> {
         .then_some("BD_DB")
 }
 
+/// Whether two database paths name the same file, allowing for different
+/// spellings of an existing parent directory (for example a symlinked temp
+/// root). The file itself need not exist.
+fn same_database_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (
+        left.parent().map(fs::canonicalize),
+        right.parent().map(fs::canonicalize),
+    ) {
+        (Some(Ok(left_parent)), Some(Ok(right_parent))) => {
+            left_parent == right_parent && left.file_name() == right.file_name()
+        }
+        _ => false,
+    }
+}
+
 /// GH #631: a read that names its database file explicitly fails when that
 /// file does not exist. The generic read-only refusal is written for a fresh
 /// clone and suggests building the database, which for a mistyped path would
 /// create a new, empty tracker in the wrong place. Report the path as not
-/// found instead (exit 2), before anything is opened or created.
+/// found instead (exit 2), before anything is opened or created. An explicit
+/// path that is the workspace's own database is not a typo: a fresh clone
+/// keeps the generic refusal and its rebuild guidance.
 fn refuse_read_of_missing_explicit_database(cli: &CliOverrides, paths: &ConfigPaths) -> Result<()> {
     let Some(source) = explicit_database_file_source(cli) else {
         return Ok(());
@@ -5500,7 +5520,10 @@ fn refuse_read_of_missing_explicit_database(cli: &CliOverrides, paths: &ConfigPa
         return Ok(());
     }
     let workspace_db = resolve_db_path(&paths.beads_dir, &paths.metadata, None);
-    let workspace_note = if workspace_db != paths.db_path && workspace_db.is_file() {
+    if same_database_path(&workspace_db, &paths.db_path) {
+        return Ok(());
+    }
+    let workspace_note = if workspace_db.is_file() {
         format!(" (this workspace's database is {})", workspace_db.display())
     } else {
         String::new()
