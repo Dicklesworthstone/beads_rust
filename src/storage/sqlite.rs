@@ -9822,6 +9822,8 @@ impl SqliteStorage {
         Ok(issues)
     }
 
+    // Only the test-only preservation scan still decodes through this helper.
+    #[cfg(test)]
     fn get_issues_by_ids_with_decoder(
         &self,
         ids: &[String],

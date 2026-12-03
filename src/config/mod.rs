@@ -5473,6 +5473,49 @@ fn read_only_storage_refusal_context(db_path: &Path) -> String {
     }
 }
 
+/// The per-invocation setting that named the database file, if any: `--db`,
+/// then `BD_DB` (the environment layer's startup `db` key). Project and user
+/// config files are not per-invocation choices. `BD_DATABASE` and `BEADS_DB`
+/// only steer workspace discovery; the file inside the workspace still comes
+/// from `metadata.json`, so neither is reported as the source here.
+fn explicit_database_file_source(cli: &CliOverrides) -> Option<&'static str> {
+    if cli.db.is_some() {
+        return Some("--db");
+    }
+    env::var_os("BD_DB")
+        .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+        .then_some("BD_DB")
+}
+
+/// GH #631: a read that names its database file explicitly fails when that
+/// file does not exist. The generic read-only refusal is written for a fresh
+/// clone and suggests building the database, which for a mistyped path would
+/// create a new, empty tracker in the wrong place. Report the path as not
+/// found instead (exit 2), before anything is opened or created.
+fn refuse_read_of_missing_explicit_database(cli: &CliOverrides, paths: &ConfigPaths) -> Result<()> {
+    let Some(source) = explicit_database_file_source(cli) else {
+        return Ok(());
+    };
+    if !matches!(paths.db_path.try_exists(), Ok(false)) {
+        return Ok(());
+    }
+    let workspace_db = resolve_db_path(&paths.beads_dir, &paths.metadata, None);
+    let workspace_note = if workspace_db != paths.db_path && workspace_db.is_file() {
+        format!(" (this workspace's database is {})", workspace_db.display())
+    } else {
+        String::new()
+    };
+    Err(BeadsError::WithContext {
+        context: format!(
+            "{source} names a database that does not exist, and a read never creates \
+             one{workspace_note}"
+        ),
+        source: Box::new(BeadsError::DatabaseNotFound {
+            path: paths.db_path.clone(),
+        }),
+    })
+}
+
 fn validate_sqlite_storage_read_only(
     db_path: &Path,
     opened: Result<Option<SqliteStorage>>,
@@ -5789,6 +5832,9 @@ fn open_storage_with_startup_config_impl(
             database_transition_failed_closed: false,
         })
     } else {
+        if cli.read_only_storage {
+            refuse_read_of_missing_explicit_database(cli, &paths)?;
+        }
         let (mut sqlite_open, owned_write_authority) = open_sqlite_storage_for_startup(
             &beads_dir,
             &paths,

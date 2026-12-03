@@ -3549,6 +3549,9 @@ fn retain_jsonl_temp_file(
 }
 
 #[cfg(unix)]
+// Promotion takes the stage name by value on every platform so a caller cannot
+// keep using it once the stage has moved; this variant only needs to borrow it.
+#[allow(clippy::needless_pass_by_value)]
 fn retain_jsonl_temp_file_with<SyncParent>(
     name: PinnedJsonlName,
     mut guard: TempFileGuard,
@@ -27103,10 +27106,14 @@ mod tests {
 
         let err = save_base_snapshot(&issues, &beads_dir).unwrap_err();
         let message = err.to_string();
+        // Since the disposable staging namespace (#632), the candidate is
+        // written to a `.br-stage.` name and the symlink is refused when the
+        // pinned retained name is checked before promotion.
         assert!(
             message.contains("regular file")
                 || message.contains("Temporary base snapshot file")
                 || message.contains("Symlink")
+                || message.contains("must not be a symlink")
                 || message.contains("Path"),
             "unexpected error: {message}"
         );
@@ -27119,6 +27126,23 @@ mod tests {
             fs::read_to_string(&temp_target).unwrap(),
             "do-not-touch",
             "symlink target should not be overwritten"
+        );
+        let symlink_path = beads_dir.join(format!("beads.base.jsonl.{pid}.tmp"));
+        assert!(
+            fs::symlink_metadata(&symlink_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the pre-existing retained name is evidence and must be left in place"
+        );
+        let leftover_stages: Vec<_> = fs::read_dir(&beads_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".br-stage."))
+            .collect();
+        assert!(
+            leftover_stages.is_empty(),
+            "a refused promotion must remove its own stage: {leftover_stages:?}"
         );
     }
 
