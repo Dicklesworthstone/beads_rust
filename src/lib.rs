@@ -26,6 +26,13 @@
 #![deny(unsafe_code)]
 // Lint configuration is in Cargo.toml [lints.clippy] section
 #![allow(clippy::module_name_repetitions)]
+// `br serve` (feature `mcp`) instantiates fastmcp's stdio server future, whose
+// `Send` proof nests deeper than rustc's default recursion limit of 128. At the
+// default the lib build emits the future-incompatible
+// `recursion_depth_exceeding_limit` warning (rust-lang/rust#159228), which a
+// later compiler turns into a hard error. fastmcp's own stdio server binaries
+// raise the limit the same way.
+#![cfg_attr(feature = "mcp", recursion_limit = "256")]
 
 pub mod cache;
 pub mod cli;
