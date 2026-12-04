@@ -61,14 +61,14 @@ clap_complete = { version = "4.6.11", features = ["unstable-dynamic"] }
 # depends on fsqlite-ext-json internally, but the 0.3.9+ extension enables
 # only serde_json's `preserve_order`; the old viral `arbitrary_precision`
 # feature no longer affects br's JSON/TOON serializers.
-# GH#533/GH#538: pin the engine to the audited published 0.4 family
-# (frankensqlite tag v0.4.10 = 92aeb2b97, which carries the
-# trusted-sharing validator and builds on macOS) so the namespace policy used
-# by br's preflight and by its engine cannot diverge, and crates.io and git
-# installs resolve the same engine.
-# VFS 0.4.11 is the compatible macOS descriptor-leak backport (upstream
-# fsqlite-vfs-v0.4.11 = 3bb28e731); keep this patch without introducing 0.5
-# engine types or a second Asupersync runtime. Upgrade the family together.
+# GH#533/GH#538: pin every engine crate exactly to one published release
+# (now frankensqlite tag v0.5.1) so the namespace policy used by br's preflight
+# and by its engine cannot diverge, and crates.io and git installs resolve the
+# same engine. 0.5.1 already contains the macOS descriptor-leak fix that the
+# 0.4 line carried as the single-crate fsqlite-vfs 0.4.11 backport.
+# Upgrade the family together, with the Asupersync pin below; the engine-family
+# gate (tests/test_fsqlite_family_gate.py) fails on mixed pins or a second
+# Asupersync runtime in the lock.
 fsqlite = { version = "=0.5.1", default-features = false, features = [
     "native",
     "linux-asupersync-uring",
@@ -92,10 +92,10 @@ fsqlite-ast = { version = "=0.5.1" }
 fsqlite-mvcc = { version = "=0.5.1" }
 fsqlite-observability = { version = "=0.5.1" }
 
-# Current-thread runtime that drives fsqlite 0.4's async (!Send) futures to
+# Current-thread runtime that drives fsqlite's async (!Send) futures to
 # completion behind the synchronous `franken_sync::Connection` bridge.
-# Match the SQLite family and the pinned FastMCP main revision so `--features
-# mcp` builds retain one Asupersync type identity at the server context boundary.
+# Match the SQLite family and the exact FastMCP pin so `--features mcp` builds
+# retain one Asupersync type identity at the server context boundary.
 # default-features = false mirrors fsqlite's own spec.
 asupersync = { version = "=0.6.2", default-features = false }
 
@@ -242,10 +242,9 @@ self_update = [
 
 # NOTE: no `[patch.crates-io]` here.
 #
-# Asupersync 0.5 and the optional FastMCP family resolve from crates.io.
-# The SQLite family is pinned exactly to 0.4.10, with the compatible VFS
-# 0.4.11 descriptor-leak backport, and carries the trusted-group namespace API.
-# This lets
+# Asupersync, the optional FastMCP family and the SQLite family (pinned
+# exactly to 0.5.1, with the trusted-group namespace API) all resolve from
+# crates.io. This lets
 # `cargo install --git https://github.com/Dicklesworthstone/beads_rust.git beads_rust --locked`
 # work without requiring sibling `frankensqlite` or `fastmcp_rust`
 # checkouts (issue #250 bug 1).
