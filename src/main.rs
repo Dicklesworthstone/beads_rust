@@ -4868,6 +4868,8 @@ mod tests {
         &["br", "orphans"],
         &["br", "sync", "--status"],
         &["br", "sync", "--witness"],
+        &["br", "sync", "--check"],
+        &["br", "sync", "--check", "HEAD"],
         &["br", "sync", "--reconcile", "--dry-run"],
         &["br", "config", "list"],
         &["br", "config", "get", "issue_prefix"],
@@ -5302,6 +5304,10 @@ mod tests {
                 "--allow-external-jsonl",
                 "--apply",
                 "--base",
+                // Reads the issue/history export pair from the work tree, the
+                // Git index or a revision (rev-parse, ls-files, ls-tree,
+                // cat-file only); admitted alone like --witness.
+                "--check",
                 "--dry-run",
                 "--error-policy",
                 "--expect-plan-sha256",
@@ -5322,6 +5328,8 @@ mod tests {
                 "--resolve-source-id",
                 "--robot",
                 "--skip-invalid-records",
+                // Writes blobs and the Git index; refused in any combination.
+                "--stage",
                 "--status",
                 "--witness",
                 "--witness-chunk-lines",
@@ -5460,6 +5468,9 @@ mod tests {
             &["br", "agents", "--add", "--force"],
             &["br", "completions", "bash", "--output", "completions.bash"],
             &["br", "sync", "--witness", "--flush-only"],
+            &["br", "sync", "--stage", "bd-one"],
+            &["br", "sync", "--check", "--stage", "bd-one"],
+            &["br", "sync", "--check", "--flush-only"],
             &["br", "doctor", "--selftest"],
             &["br", "doctor", "--bundle", "doctor.tar.gz"],
             &[
