@@ -498,23 +498,23 @@ fn skipped_human_message(skipped: &SkippedIssue) -> String {
     format!("Skipped {}: {}", id.as_ref(), reason.as_ref())
 }
 
-/// Note for a closed parent whose `<parent>.<n>` ids are still open but carry
-/// no `parent-child` link, so they were not treated as its children (#618).
-fn unlinked_dot_children_warning(parent_id: &str, unlinked: &[String]) -> String {
+/// Keep human-readable diagnostics bounded even for epics with many children.
+pub(super) fn preview_issue_ids(ids: &[String]) -> String {
     const PREVIEW: usize = 5;
-    let mut listed = unlinked
-        .iter()
-        .take(PREVIEW)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if unlinked.len() > PREVIEW {
+    let mut listed = ids[..ids.len().min(PREVIEW)].join(", ");
+    if ids.len() > PREVIEW {
         use std::fmt::Write as _;
-        let _ = write!(listed, ", +{} more", unlinked.len() - PREVIEW);
+        let _ = write!(listed, ", +{} more", ids.len() - PREVIEW);
     }
+    listed
+}
+
+/// Note for a parent with open dotted IDs that lack a parent-child link (#618).
+pub(super) fn unlinked_dot_children_warning(parent_id: &str, unlinked: &[String]) -> String {
+    let listed = preview_issue_ids(unlinked);
     format!(
-        "{parent_id} closed; {} open issue(s) with ids under it have no parent-child link and \
-         were not treated as its children: {listed} (link one with \
+        "{parent_id}: {} open issue(s) with ids under it have no parent-child link and \
+         do not count toward closure: {listed} (link one with \
          `br dep add <child> {parent_id} --type parent-child` if it belongs to {parent_id})",
         unlinked.len()
     )
@@ -1016,7 +1016,12 @@ fn execute_route_with_storage(
         ));
     }
 
-    let epic_counts = storage_ctx.storage.get_epic_counts()?;
+    let close_guards = if args.force {
+        HashMap::new()
+    } else {
+        let ids = resolved_ids.iter().map(String::as_str).collect::<Vec<_>>();
+        storage_ctx.storage.get_close_guards(&ids)?
+    };
     let blocked_before: Vec<String> = if args.suggest_next {
         storage_ctx
             .storage
@@ -1089,10 +1094,15 @@ fn execute_route_with_storage(
             continue;
         }
 
-        if !args.force
-            && let Some(&(total, closed)) = epic_counts.get(id)
-            && closed < total
-        {
+        if args.force {
+            open_issues.insert(id.clone(), issue);
+            continue;
+        }
+
+        let guard = close_guards.get(id);
+        if let Some(guard) = guard.filter(|guard| guard.closed_children < guard.total_children) {
+            let total = guard.total_children;
+            let closed = guard.closed_children;
             let label = if issue.issue_type == IssueType::Epic {
                 "epic"
             } else {
@@ -1118,40 +1128,22 @@ fn execute_route_with_storage(
         // with `br dep remove` — does not hold the parent open. It is named in
         // a warning instead, so a migration that dropped the links stays
         // visible rather than closing silently.
-        if !args.force {
-            let unlinked = storage_ctx
-                .storage
-                .get_open_unlinked_dot_notation_children(id)?
-                .into_iter()
-                .filter(|child_id| !requested_ids.contains(child_id))
-                .collect::<Vec<_>>();
-            if !unlinked.is_empty() {
-                unlinked_dot_children_by_id.insert(id.clone(), unlinked);
-            }
-        }
-
-        if args.force {
-            open_issues.insert(id.clone(), issue);
-            continue;
-        }
-
-        // Use *close* blockers, not generic blockers: a `parent-child` edge is
-        // hierarchy, not a prerequisite from the parent to the child, so a
-        // finished child must be closable even while its parent epic is itself
-        // blocked or open (#355). `get_close_blockers` strips the propagated
-        // `:parent-blocked` markers while retaining real prerequisite edges on
-        // the child and the `:child-open` close-ordering rollup.
-        let close_blockers_result = storage_ctx.storage.get_close_blockers(id);
-        let mut blocker_ids = preserve_blocked_cache_on_error(
-            &mut storage_ctx.storage,
-            cache_dirty,
-            "close",
-            close_blockers_result,
-        )?;
-        blocker_ids.sort();
-        blocker_ids.dedup();
-        let (internal_blockers, external_blockers): (Vec<String>, Vec<String>) = blocker_ids
+        let unlinked = storage_ctx
+            .storage
+            .get_open_unlinked_dot_notation_children(id)?
             .into_iter()
+            .filter(|child_id| !requested_ids.contains(child_id))
+            .collect::<Vec<_>>();
+        if !unlinked.is_empty() {
+            unlinked_dot_children_by_id.insert(id.clone(), unlinked);
+        }
+
+        let blocker_ids = guard
+            .map(|guard| guard.blockers.as_slice())
+            .unwrap_or_default();
+        let (internal_blockers, external_blockers): (Vec<String>, Vec<String>) = blocker_ids
+            .iter()
+            .cloned()
             .partition(|blocker_id| requested_ids.contains(blocker_id));
         internal_blockers_by_id.insert(id.clone(), internal_blockers);
         external_blockers_by_id.insert(id.clone(), external_blockers);

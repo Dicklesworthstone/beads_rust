@@ -457,7 +457,7 @@ fn compute_summary(
             && !matches!(issue.status, Status::Closed | Status::Tombstone)
             && !issue.is_template
         {
-            epics.push(issue.id.clone());
+            epics.push(issue.id.as_str());
         }
     }
 
@@ -480,8 +480,11 @@ fn compute_summary(
     status_blocked_ids.extend(dependency_blocked_ids.iter().map(String::as_str));
     let blocked = status_blocked_ids.len();
 
-    // Epics eligible for closure: all children closed
-    let epics_eligible = count_epics_eligible_for_closure(storage, &epics)?;
+    let epics_eligible = storage
+        .get_close_guards(&epics)?
+        .values()
+        .filter(|guard| guard.eligible_for_epic_close())
+        .count();
 
     // Average lead time
     let avg_lead_time = if lead_times.is_empty() {
@@ -527,27 +530,6 @@ fn is_potential_ready_candidate(issue: &StatsIssueRow, now: &chrono::DateTime<Ut
             .defer_until
             .as_ref()
             .is_none_or(|defer_until| defer_until <= now)
-}
-
-/// Count epics that have all children closed.
-fn count_epics_eligible_for_closure(storage: &SqliteStorage, epic_ids: &[String]) -> Result<usize> {
-    if epic_ids.is_empty() {
-        return Ok(0);
-    }
-
-    let mut eligible = 0;
-    let counts = storage.get_epic_counts()?;
-
-    for epic_id in epic_ids {
-        if let Some(&(total, closed)) = counts.get(epic_id)
-            && total > 0
-            && total == closed
-        {
-            eligible += 1;
-        }
-    }
-
-    Ok(eligible)
 }
 
 /// Compute breakdown by issue type.

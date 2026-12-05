@@ -942,6 +942,9 @@ pub struct EpicStatus {
     pub total_children: usize,
     pub closed_children: usize,
     pub eligible_for_close: bool,
+    /// Open linked children and prerequisites that prevent a direct close.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub close_blockers: Vec<String>,
 }
 
 /// Relationship between two issues.
@@ -3053,11 +3056,19 @@ mod tests {
             total_children: 10,
             closed_children: 7,
             eligible_for_close: false,
+            close_blockers: vec!["bd-task".to_string()],
         };
 
         let json = serde_json::to_string(&epic_status).unwrap();
         assert!(json.contains("\"total_children\":10"));
         assert!(json.contains("\"closed_children\":7"));
         assert!(json.contains("\"eligible_for_close\":false"));
+        let mut legacy_row = serde_json::to_value(&epic_status).unwrap();
+        assert_eq!(
+            legacy_row.as_object_mut().unwrap().remove("close_blockers"),
+            Some(serde_json::json!(["bd-task"]))
+        );
+        let legacy: EpicStatus = serde_json::from_value(legacy_row).unwrap();
+        assert!(legacy.close_blockers.is_empty());
     }
 }

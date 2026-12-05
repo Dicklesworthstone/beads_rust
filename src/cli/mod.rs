@@ -2077,7 +2077,7 @@ pub enum DepCommands {
 pub enum EpicCommands {
     /// Show status of all epics (progress, eligibility)
     Status(EpicStatusArgs),
-    /// Close epics that are eligible (all children closed)
+    /// Close unblocked epics whose linked children are all complete
     #[command(name = "close-eligible")]
     CloseEligible(EpicCloseEligibleArgs),
 }

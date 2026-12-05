@@ -1481,6 +1481,19 @@ br epic <COMMAND>
 | `status [--eligible-only]` | Show epic status with child progress and eligibility |
 | `close-eligible [--dry-run] [--transition-comment <TEXT>]` | Atomically close eligible epics; attach one fresh transition comment to each |
 
+`epic status` and the eligible count in `stats` use the same dependency checks
+as `br close`. Automatic closure requires at least one linked, non-template
+child, all such children closed or tombstoned, and no open prerequisite.
+For a blocked epic, `epic status --json` names the issues in `close_blockers`.
+An open dotted ID detached from its parent is advisory. The dry run lists such
+IDs in `unlinked_dot_children` when present. Childless epics can be closed
+explicitly with `br close <id>`.
+
+Use `epic close-eligible --dry-run` to check the selected batch against the
+workspace's close policy, workflow transitions and capacity limits. A close-policy
+refusal marks every preview row ineligible because the batch is atomic. A workflow
+or capacity refusal returns the same error as the write.
+
 ---
 
 ### comments

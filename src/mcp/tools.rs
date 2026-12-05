@@ -2552,13 +2552,7 @@ fn validate_mcp_close(
         .get_issue(id)
         .map_err(beads_to_mcp)?
         .ok_or_else(|| beads_to_mcp(BeadsError::IssueNotFound { id: id.to_string() }))?;
-    // Children are `parent-child` links, as in `br close` (GitHub #618): an
-    // open linked child holds any parent open (the cached `child-open`
-    // blocker covers only epics), and a dot-shaped id with no link does not.
-    let mut blockers = storage.get_close_blockers(id).map_err(beads_to_mcp)?;
-    blockers.extend(storage.get_open_linked_children(id).map_err(beads_to_mcp)?);
-    blockers.sort();
-    blockers.dedup();
+    let blockers = storage.get_close_blockers(id).map_err(beads_to_mcp)?;
     if !blockers.is_empty() {
         return Err(McpError::with_data(
             McpErrorCode::ToolExecutionError,

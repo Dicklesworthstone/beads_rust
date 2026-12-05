@@ -1,6 +1,6 @@
 mod common;
 
-use common::cli::{BrWorkspace, extract_json_payload, run_br};
+use common::cli::{BrRun, BrWorkspace, extract_json_payload, parse_json_value, run_br};
 use serde_json::Value;
 
 fn parse_created_id(stdout: &str) -> String {
@@ -811,6 +811,212 @@ fn e2e_epic_closed_epic_not_shown() {
     );
 }
 
+fn run_ok(workspace: &BrWorkspace, args: &[&str], label: &str) -> BrRun {
+    let result = run_br(workspace, args, label);
+    assert!(result.status.success(), "{args:?}: {}", result.stderr);
+    result
+}
+
+fn completed_epic(workspace: &BrWorkspace, title: &str) -> String {
+    let epic = run_ok(workspace, &["create", title, "--type", "epic"], title);
+    let epic_id = parse_created_id(&epic.stdout);
+    let task = run_ok(
+        workspace,
+        &["create", "Linked child", "--parent", &epic_id],
+        "create_linked_child",
+    );
+    let child_id = parse_created_id(&task.stdout);
+    run_ok(workspace, &["close", &child_id], "close_linked_child");
+    epic_id
+}
+
+#[test]
+fn e2e_epic_detached_dotted_child_is_advisory() {
+    let _log = common::test_log("e2e_epic_detached_dotted_child_is_advisory");
+    let workspace = BrWorkspace::new();
+    run_ok(&workspace, &["init"], "init");
+    let epic_id = completed_epic(&workspace, "Rescoped epic");
+    let task = run_ok(
+        &workspace,
+        &["create", "Detached task", "--parent", &epic_id],
+        "create_detached_task",
+    );
+    let detached_id = parse_created_id(&task.stdout);
+    assert!(detached_id.starts_with(&format!("{epic_id}.")));
+    run_ok(
+        &workspace,
+        &["dep", "remove", &detached_id, &epic_id],
+        "detach_task",
+    );
+
+    let status = run_ok(&workspace, &["epic", "status", "--json"], "status");
+    let dry_run = run_ok(
+        &workspace,
+        &["epic", "close-eligible", "--dry-run", "--json"],
+        "dry_run",
+    );
+    let preview = parse_json_value(&dry_run.stdout);
+    assert_eq!(
+        preview[0]["unlinked_dot_children"],
+        serde_json::json!([detached_id])
+    );
+    for rows in [parse_json_value(&status.stdout), preview] {
+        assert_eq!(rows[0]["epic"]["id"], epic_id);
+        assert_eq!(rows[0]["closed_children"], 1);
+        assert_eq!(rows[0]["total_children"], 1);
+        assert_eq!(rows[0]["eligible_for_close"], true);
+    }
+    let close = run_ok(&workspace, &["close", &epic_id], "close_epic");
+    assert!(close.stderr.contains("no parent-child link"), "{close:?}");
+    assert!(close.stderr.contains(&detached_id), "{close:?}");
+    run_ok(&workspace, &["reopen", &epic_id], "reopen_epic");
+    let bulk = run_ok(
+        &workspace,
+        &["epic", "close-eligible", "--json"],
+        "bulk_close",
+    );
+    let result = parse_json_value(&bulk.stdout);
+    assert_eq!(result["closed"], serde_json::json!([epic_id]));
+    assert_eq!(
+        result["unlinked_dot_children"][&epic_id],
+        serde_json::json!([detached_id])
+    );
+    let detached = run_ok(&workspace, &["show", &detached_id, "--json"], "show_task");
+    assert_eq!(parse_json_value(&detached.stdout)[0]["status"], "open");
+}
+
+#[test]
+fn e2e_epic_completed_children_with_open_prerequisite() {
+    let _log = common::test_log("e2e_epic_completed_children_with_open_prerequisite");
+    let workspace = BrWorkspace::new();
+    run_ok(&workspace, &["init"], "init");
+    let blocked_id = completed_epic(&workspace, "Blocked epic");
+    let ready_id = completed_epic(&workspace, "Ready epic");
+    let prerequisite = run_ok(&workspace, &["create", "Prerequisite"], "create_blocker");
+    let blocker_id = parse_created_id(&prerequisite.stdout);
+    run_ok(
+        &workspace,
+        &["dep", "add", &blocked_id, &blocker_id],
+        "block_epic",
+    );
+
+    let status = run_ok(&workspace, &["epic", "status", "--json"], "status");
+    let rows = parse_json_value(&status.stdout);
+    let blocked = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["epic"]["id"] == blocked_id)
+        .expect("blocked epic in status");
+    assert_eq!(blocked["closed_children"], 1);
+    assert_eq!(blocked["total_children"], 1);
+    assert_eq!(blocked["eligible_for_close"], false);
+    assert_eq!(blocked["close_blockers"], serde_json::json!([blocker_id]));
+    let direct = run_br(&workspace, ["close", &blocked_id, "--json"], "direct_close");
+    assert_eq!(direct.status.code(), Some(3), "{direct:?}");
+    assert!(direct.stdout.contains(&blocker_id), "{direct:?}");
+
+    for (label, args) in [
+        ("eligible", ["epic", "status", "--eligible-only", "--json"]),
+        ("dry_run", ["epic", "close-eligible", "--dry-run", "--json"]),
+    ] {
+        let rows = parse_json_value(&run_ok(&workspace, &args, label).stdout);
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["epic"]["id"], ready_id);
+    }
+    let stats = run_ok(&workspace, &["stats", "--json"], "stats");
+    assert_eq!(
+        parse_json_value(&stats.stdout)["summary"]["epics_eligible_for_closure"],
+        1
+    );
+
+    let close = run_ok(&workspace, &["epic", "close-eligible", "--json"], "close");
+    assert_eq!(
+        parse_json_value(&close.stdout)["closed"],
+        serde_json::json!([ready_id])
+    );
+    let still_open = run_ok(&workspace, &["show", &blocked_id, "--json"], "show_blocked");
+    assert_eq!(parse_json_value(&still_open.stdout)[0]["status"], "open");
+
+    run_ok(&workspace, &["close", &blocker_id], "close_blocker");
+    let retry = run_ok(&workspace, &["epic", "close-eligible", "--json"], "retry");
+    assert_eq!(
+        parse_json_value(&retry.stdout)["closed"],
+        serde_json::json!([blocked_id])
+    );
+}
+
+#[test]
+fn e2e_epic_dry_run_enforces_workflow_transition() {
+    let _log = common::test_log("e2e_epic_dry_run_enforces_workflow_transition");
+    let workspace = BrWorkspace::new();
+    run_ok(&workspace, &["init"], "init");
+    let epic_id = completed_epic(&workspace, "Reviewed epic");
+    std::fs::write(
+        workspace.root.join(".beads/policy.yaml"),
+        "workflow:\n  strict: true\n  statuses: [open, in_progress, closed]\n  transitions:\n    open: [in_progress]\n    in_progress: [closed]\n",
+    )
+    .unwrap();
+
+    let preview = run_br(
+        &workspace,
+        ["epic", "close-eligible", "--dry-run", "--json"],
+        "preview_forbidden_transition",
+    );
+    let apply = run_br(
+        &workspace,
+        ["epic", "close-eligible", "--json"],
+        "apply_forbidden_transition",
+    );
+    assert_eq!(preview.status.code(), Some(4), "{preview:?}");
+    assert_eq!(apply.status.code(), preview.status.code(), "{apply:?}");
+    let refusal = parse_json_value(&preview.stdout);
+    assert_eq!(refusal["error"]["code"], "VALIDATION_FAILED");
+    assert_eq!(parse_json_value(&apply.stdout)["error"], refusal["error"]);
+    let shown = run_ok(&workspace, &["show", &epic_id, "--json"], "after_refusal");
+    assert_eq!(parse_json_value(&shown.stdout)[0]["status"], "open");
+
+    run_ok(
+        &workspace,
+        &["update", &epic_id, "--status", "in_progress"],
+        "advance_epic",
+    );
+    let mut with_comment = vec![
+        "epic",
+        "close-eligible",
+        "--json",
+        "--transition-comment",
+        "   ",
+    ];
+    let apply = run_br(&workspace, &with_comment, "invalid_comment");
+    with_comment.push("--dry-run");
+    let preview = run_br(&workspace, &with_comment, "preview_invalid_comment");
+    assert!(!apply.status.success(), "{apply:?}");
+    assert_eq!(preview.status.code(), apply.status.code(), "{preview:?}");
+    assert_eq!(
+        parse_json_value(&preview.stdout)["error"],
+        parse_json_value(&apply.stdout)["error"]
+    );
+    let shown = run_ok(
+        &workspace,
+        &["show", &epic_id, "--json"],
+        "after_invalid_comment",
+    );
+    assert_eq!(parse_json_value(&shown.stdout)[0]["status"], "in_progress");
+
+    let preview = run_ok(
+        &workspace,
+        &["epic", "close-eligible", "--dry-run", "--json"],
+        "preview_allowed_transition",
+    );
+    assert_eq!(parse_json_value(&preview.stdout)[0]["epic"]["id"], epic_id);
+    let apply = run_ok(&workspace, &["epic", "close-eligible", "--json"], "close");
+    assert_eq!(
+        parse_json_value(&apply.stdout)["closed"],
+        serde_json::json!([epic_id])
+    );
+}
+
 #[test]
 fn e2e_epic_deleted_child_removes_dependency() {
     // When a child task is deleted, its dependencies are also removed.
@@ -963,6 +1169,7 @@ fn e2e_epic_close_eligible_enforces_close_policy() {
     assert_eq!(rows.len(), 2, "{rows:?}");
     for row in &rows {
         assert!(row["epic"]["id"].is_string(), "{row}");
+        assert_eq!(row["eligible_for_close"], false, "{row}");
         assert!(
             row["policy_summary"].is_string()
                 && !row["policy_violations"]

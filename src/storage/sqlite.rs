@@ -1494,9 +1494,8 @@ const CHILD_OPEN_BLOCKER_SUFFIX: &str = ":child-open";
 /// child must be *claimable / startable* (#357) even while its parent epic is
 /// blocked. The producer
 /// ([`SqliteStorage::propagate_blocked_parents`]) embeds this suffix in
-/// `blocked_issues_cache`; both [`SqliteStorage::get_close_blockers`] and
-/// [`SqliteStorage::get_start_blockers`] filter it back out so neither the close
-/// gate nor the start/claim gate treats it as a real blocker.
+/// `blocked_issues_cache`. [`SqliteStorage::get_start_blockers`] filters it
+/// back out. Close guards read the issue's own prerequisites and child links.
 const PARENT_BLOCKED_SUFFIX: &str = ":parent-blocked";
 const NEEDS_FLUSH_KEY: &str = "needs_flush";
 /// Metadata key holding a sorted JSON array of issue IDs that were
@@ -8306,6 +8305,96 @@ impl SqliteStorage {
         Ok(())
     }
 
+    fn preflight_workflow_transitions_in_tx(
+        conn: &Connection,
+        workflow: &crate::close_policy::Workflow,
+        updates: &[(String, IssueUpdate)],
+    ) -> Result<Vec<CapacityBatchTransition>> {
+        let mut transitions = Vec::new();
+        for (id, update) in updates {
+            let issue = Self::get_issue_from_conn(conn, id)?
+                .ok_or_else(|| BeadsError::IssueNotFound { id: id.clone() })?;
+            let current_status = if workflow.gate_policies.is_empty() {
+                issue.status
+            } else {
+                issue.status.as_str().trim().parse()?
+            };
+            if current_status == Status::Tombstone && !update.is_empty() {
+                return Err(BeadsError::Validation {
+                    field: "issue_id".to_string(),
+                    reason: format!("cannot update tombstone issue: {id}"),
+                });
+            }
+            if let Some(status) = &update.status
+                && (current_status != *status || update.reclaim.is_some())
+            {
+                transitions.push(CapacityBatchTransition {
+                    issue_id: id.clone(),
+                    from: Some(current_status.as_str().to_string()),
+                    to: status.as_str().to_string(),
+                    issue_type: update
+                        .issue_type
+                        .as_ref()
+                        .map(|issue_type| issue_type.as_str().to_string()),
+                    prospective_assignee: update
+                        .assignee
+                        .as_ref()
+                        .unwrap_or(&issue.assignee)
+                        .clone(),
+                    current_assignee: issue.assignee,
+                    ownership_handoff: update.reclaim.is_some(),
+                });
+            }
+        }
+        Self::enforce_workflow_transition_batch_in_tx(conn, workflow, updates)?;
+        Ok(transitions)
+    }
+
+    /// Preview the workflow verdict for the exact updates planned by epic close.
+    /// The write transaction repeats the checks before committing the batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the workflow or capacity refusal for this batch, or a storage error.
+    pub(crate) fn preview_close_workflow(
+        &self,
+        updates: &[(String, IssueUpdate)],
+        actor: &str,
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.with_read_transaction(|storage| {
+            let conn = &storage.conn;
+            let transitions = Self::preflight_workflow_transitions_in_tx(
+                conn,
+                &storage.workflow_transition_policy,
+                updates,
+            )?;
+            let capacity = &storage.workflow_capacity_policy;
+            if capacity.is_active() && !transitions.is_empty() {
+                let exemptions = Self::load_capacity_exemption_index_read_only(conn, capacity)?;
+                let acting = CapacityActingContext::new(
+                    actor,
+                    &storage.pending_event_attribution_for_review(),
+                );
+                Self::evaluate_workflow_capacity_with_exemptions(
+                    conn,
+                    capacity,
+                    &transitions,
+                    &acting,
+                    &exemptions,
+                )?;
+            }
+            // The writer validates comments after capacity admits the batch.
+            // Preserve the same first refusal without inserting a comment.
+            for (id, update) in updates {
+                validated_transition_comment(id, actor, update)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Update an ordered set of issues in one `BEGIN IMMEDIATE` transaction.
     ///
     /// Capacity is preflighted against the batch's final prospective state and
@@ -8396,43 +8485,8 @@ impl SqliteStorage {
                 // contention diagnostic. Derive the audit again on each retry.
                 let reclaim_updates = Self::prepare_reclaim_updates_in_tx(conn, updates, actor)?;
                 let updates = reclaim_updates.as_deref().unwrap_or(updates);
-                let mut transitions = Vec::new();
-                for (id, update) in updates {
-                    let issue = Self::get_issue_from_conn(conn, id)?
-                        .ok_or_else(|| BeadsError::IssueNotFound { id: id.clone() })?;
-                    let current_status = if canonicalize_status {
-                        issue.status.as_str().trim().parse()?
-                    } else {
-                        issue.status.clone()
-                    };
-                    if current_status == Status::Tombstone && !update.is_empty() {
-                        return Err(BeadsError::Validation {
-                            field: "issue_id".to_string(),
-                            reason: format!("cannot update tombstone issue: {id}"),
-                        });
-                    }
-                    if let Some(status) = &update.status
-                        && (current_status != *status || update.reclaim.is_some())
-                    {
-                        transitions.push(CapacityBatchTransition {
-                            issue_id: id.clone(),
-                            from: Some(current_status.as_str().to_string()),
-                            to: status.as_str().to_string(),
-                            issue_type: update
-                                .issue_type
-                                .as_ref()
-                                .map(|issue_type| issue_type.as_str().to_string()),
-                            current_assignee: issue.assignee.clone(),
-                            prospective_assignee: match &update.assignee {
-                                Some(prospective) => prospective.clone(),
-                                None => issue.assignee.clone(),
-                            },
-                            ownership_handoff: update.reclaim.is_some(),
-                        });
-                    }
-                }
-
-                Self::enforce_workflow_transition_batch_in_tx(conn, &workflow_policy, updates)?;
+                let transitions =
+                    Self::preflight_workflow_transitions_in_tx(conn, &workflow_policy, updates)?;
                 let mut dependency_block_proofs =
                     Self::prepare_dependency_block_proofs_in_tx(conn, updates, actor, &workflow_policy)?;
 
@@ -8897,11 +8951,7 @@ impl SqliteStorage {
                     None,
                 );
 
-                if updates.reclaim.is_none()
-                    && let Some(comment) = updates.transition_comment.as_deref()
-                {
-                    let comment = comment.trim();
-                    validate_new_comment(id, actor, comment)?;
+                if let Some(comment) = validated_transition_comment(id, actor, updates)? {
                     insert_comment_row(conn, id, actor, comment)?;
                     ctx.record_event(EventType::Commented, id, Some(comment.to_string()));
                 }
@@ -12469,29 +12519,19 @@ impl SqliteStorage {
         Ok(Self::blocker_refs_to_issue_ids(&start_blocker_refs))
     }
 
-    /// Get the blockers that prevent *closing* an issue.
-    ///
-    /// This is [`get_blockers`](Self::get_blockers) minus the
-    /// `:parent-blocked` rollup markers. Those markers encode a *readiness*
-    /// constraint propagated from an already-blocked parent epic down onto its
-    /// children — a child of a blocked epic is not "ready" to be *started* —
-    /// but `parent-child` is hierarchy, not a prerequisite edge from the parent
-    /// to the child. A finished child must be closable even while its parent
-    /// epic remains blocked or open (#355). Real prerequisite edges on the
-    /// child itself (`blocks`, `conditional-blocks`, `waits-for`) and the
-    /// `:child-open` close-ordering rollup (so an epic still can't close over
-    /// open children) are retained.
+    /// Return the issue's open prerequisites and open linked children, sorted
+    /// by ID. A child may close while its parent is blocked (#355). Open
+    /// children hold parents of any type open (#618).
     ///
     /// # Errors
     ///
     /// Returns an error if the database query fails.
     pub fn get_close_blockers(&self, issue_id: &str) -> Result<Vec<String>> {
-        let close_blocker_refs: Vec<String> = self
-            .get_blocker_refs(issue_id)?
-            .into_iter()
-            .filter(|blocker| !blocker.ends_with(PARENT_BLOCKED_SUFFIX))
-            .collect();
-        Ok(Self::blocker_refs_to_issue_ids(&close_blocker_refs))
+        Ok(self
+            .get_close_guards(&[issue_id])?
+            .remove(issue_id)
+            .unwrap_or_default()
+            .blockers)
     }
 
     /// Return the raw, annotation-bearing blocker refs for an issue (e.g.
@@ -13023,7 +13063,8 @@ impl SqliteStorage {
 
         // Recompute only the affected component instead of rebuilding the full
         // blocker graph inside the active write transaction.
-        let mut blocked_issues_map = Self::load_direct_blockers_for_ids_impl(conn, &affected)?;
+        let affected_ids: Vec<_> = affected.iter().map(String::as_str).collect();
+        let mut blocked_issues_map = Self::load_direct_blockers_for_ids_impl(conn, &affected_ids)?;
         Self::propagate_blocked_parents(&mut blocked_issues_map, &affected_children_by_parent);
         let child_blockers = Self::load_local_open_child_blockers_for_ids_impl(conn, &affected)?;
         for (parent_id, mut blockers) in child_blockers {
@@ -13146,22 +13187,21 @@ impl SqliteStorage {
 
     fn load_direct_blockers_for_ids_impl(
         conn: &Connection,
-        issue_ids: &HashSet<String>,
+        issue_ids: &[&str],
     ) -> Result<HashMap<String, Vec<String>>> {
         if issue_ids.is_empty() {
             return Ok(HashMap::new());
         }
 
         let mut blocked_issues_map: HashMap<String, Vec<String>> = HashMap::new();
-        let issue_ids: Vec<_> = issue_ids.iter().collect();
 
         for chunk in issue_ids.chunks(400) {
-            let placeholders: Vec<&str> = chunk.iter().map(|_| "?").collect();
+            let predicate = bound_issue_id_predicate(chunk.len());
             let sql = format!(
                 "SELECT DISTINCT d.issue_id, d.depends_on_id || ':' || COALESCE(i.status, 'unknown')
                  FROM dependencies d
                  LEFT JOIN issues i ON d.depends_on_id = i.id
-                 WHERE d.issue_id IN ({})
+                 WHERE d.issue_id {predicate}
                    AND d.type IN ('blocks', 'conditional-blocks', 'waits-for')
                    AND d.depends_on_id NOT LIKE 'external:%'
                    AND (
@@ -13169,11 +13209,10 @@ impl SqliteStorage {
                      OR i.id IS NULL
                    )
                    AND (i.is_template = 0 OR i.is_template IS NULL OR i.id IS NULL)",
-                placeholders.join(", ")
             );
             let params: Vec<SqliteValue> = chunk
                 .iter()
-                .map(|issue_id| SqliteValue::from(issue_id.as_str()))
+                .map(|&issue_id| SqliteValue::from(issue_id))
                 .collect();
             let rows = conn.query_with_params(&sql, &params)?;
 
@@ -14092,42 +14131,104 @@ impl SqliteStorage {
             .collect())
     }
 
-    /// Get epic counts (total children, closed children) for all epics.
+    /// Read the linked-child progress and structural close blockers for the
+    /// requested IDs. An absent entry has no children and no blockers.
     ///
-    /// Returns a map from epic ID to (`total_children`, `closed_children`).
+    /// Read the actual prerequisites and child links. Parent readiness can be
+    /// inherited, but close blockers cannot (#355). This also works when the
+    /// readiness cache is stale, without rebuilding it for every candidate.
+    pub(crate) fn get_close_guards(
+        &self,
+        issue_ids: &[&str],
+    ) -> Result<HashMap<String, CloseGuard>> {
+        if issue_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let read_guards = |storage: &Self| {
+            let mut ids = issue_ids.to_vec();
+            ids.sort_unstable();
+            ids.dedup();
+            let mut guards = storage.linked_child_guards(Some(&ids))?;
+            let prerequisites = Self::load_direct_blockers_for_ids_impl(&storage.conn, &ids)?;
+            for (id, blockers) in prerequisites {
+                let guard = guards.entry(id).or_default();
+                guard
+                    .blockers
+                    .extend(Self::blocker_refs_to_issue_ids(&blockers));
+                guard.blockers.sort_unstable();
+                guard.blockers.dedup();
+            }
+            Ok(guards)
+        };
+        if self.conn.as_async().in_transaction() {
+            read_guards(self)
+        } else {
+            self.with_read_transaction(read_guards)
+        }
+    }
+
+    fn linked_child_guards(
+        &self,
+        parent_ids: Option<&[&str]>,
+    ) -> Result<HashMap<String, CloseGuard>> {
+        // Aggregate in Rust: fsqlite cannot SUM a CASE expression here.
+        const CHILDREN: &str = "SELECT d.depends_on_id, d.issue_id, i.status FROM dependencies d
+             JOIN issues i ON d.issue_id = i.id
+             WHERE d.type = 'parent-child'
+               AND (i.is_template = 0 OR i.is_template IS NULL)";
+        let mut guards: HashMap<String, CloseGuard> = HashMap::new();
+        let mut record = |rows: Vec<Row>| {
+            for row in &rows {
+                let Some(parent) = row.get(0).and_then(SqliteValue::as_text) else {
+                    continue;
+                };
+                let Some(child) = row.get(1).and_then(SqliteValue::as_text) else {
+                    continue;
+                };
+                let guard = guards.entry(parent.to_owned()).or_default();
+                guard.total_children += 1;
+                if matches!(
+                    row.get(2).and_then(SqliteValue::as_text),
+                    Some("closed" | "tombstone")
+                ) {
+                    guard.closed_children += 1;
+                } else {
+                    guard.blockers.push(child.to_owned());
+                }
+            }
+        };
+        if let Some(ids) = parent_ids {
+            for chunk in ids.chunks(SQLITE_VAR_LIMIT) {
+                let predicate = bound_issue_id_predicate(chunk.len());
+                let sql = format!("{CHILDREN} AND d.depends_on_id {predicate}");
+                let params = chunk
+                    .iter()
+                    .copied()
+                    .map(SqliteValue::from)
+                    .collect::<Vec<_>>();
+                record(self.conn.query_with_params(&sql, &params)?);
+            }
+        } else {
+            record(self.conn.query(CHILDREN)?);
+        }
+        for guard in guards.values_mut() {
+            guard.blockers.sort_unstable();
+            guard.blockers.dedup();
+        }
+        Ok(guards)
+    }
+
+    /// Return linked-child counts (total, terminal) for all parent issues.
     ///
     /// # Errors
     ///
     /// Returns an error if the database query fails.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    pub fn get_epic_counts(&self) -> Result<std::collections::HashMap<String, (usize, usize)>> {
-        // Fetch raw rows and aggregate in Rust to avoid SUM(CASE WHEN ... THEN 1 ELSE 0 END)
-        // which crashes fsqlite (it doesn't support non-column arguments in aggregate functions).
-        let rows = self.conn.query(
-            "SELECT
-                d.depends_on_id AS epic_id,
-                i.status
-             FROM dependencies d
-             JOIN issues i ON d.issue_id = i.id
-             WHERE d.type = 'parent-child'
-               AND (i.is_template = 0 OR i.is_template IS NULL)",
-        )?;
-        let mut counts: std::collections::HashMap<String, (usize, usize)> =
-            std::collections::HashMap::new();
-        for row in &rows {
-            let epic_id = row
-                .get(0)
-                .and_then(SqliteValue::as_text)
-                .unwrap_or("")
-                .to_string();
-            let status = row.get(1).and_then(SqliteValue::as_text).unwrap_or("");
-            let entry = counts.entry(epic_id).or_insert((0, 0));
-            entry.0 += 1; // total
-            if status == "closed" || status == "tombstone" {
-                entry.1 += 1; // closed
-            }
-        }
-        Ok(counts)
+    pub fn get_epic_counts(&self) -> Result<HashMap<String, (usize, usize)>> {
+        Ok(self
+            .linked_child_guards(None)?
+            .into_iter()
+            .map(|(id, guard)| (id, (guard.total_children, guard.closed_children)))
+            .collect())
     }
 
     /// Returns IDs shaped like direct dot-notation children of `parent_id`
@@ -14175,39 +14276,18 @@ impl SqliteStorage {
         Ok(result)
     }
 
-    /// Returns the children of `parent_id` that still hold it open: issues
-    /// linked to it by a `parent-child` dependency whose status is neither
-    /// `closed` nor `tombstone`, templates excluded. These are the children
-    /// `get_epic_counts()` counts for `br close`, for any parent type; the MCP
-    /// close tool uses this to refuse the same closes (GitHub #618).
+    /// Return the nonterminal, non-template children linked to `parent_id`.
+    /// They hold a parent of any issue type open (GitHub #618).
     ///
     /// # Errors
     ///
     /// Returns an error if the database query fails.
     pub fn get_open_linked_children(&self, parent_id: &str) -> Result<Vec<String>> {
-        // Same row shape as `get_epic_counts`: filter the status in Rust.
-        let rows = self.conn.query_with_params(
-            "SELECT d.issue_id, i.status
-             FROM dependencies d
-             JOIN issues i ON d.issue_id = i.id
-             WHERE d.depends_on_id = ?
-               AND d.type = 'parent-child'
-               AND (i.is_template = 0 OR i.is_template IS NULL)",
-            &[SqliteValue::from(parent_id)],
-        )?;
-        let mut result = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let status = row.get(1).and_then(SqliteValue::as_text).unwrap_or("");
-            if status == "closed" || status == "tombstone" {
-                continue;
-            }
-            if let Some(id) = row.get(0).and_then(SqliteValue::as_text) {
-                result.push(id.to_string());
-            }
-        }
-        result.sort();
-        result.dedup();
-        Ok(result)
+        Ok(self
+            .linked_child_guards(Some(&[parent_id]))?
+            .remove(parent_id)
+            .unwrap_or_default()
+            .blockers)
     }
 
     /// Add a dependency between issues.
@@ -20937,6 +21017,31 @@ fn is_transient_wal_tail_read_error(error: &dyn std::fmt::Display) -> bool {
         && (message.contains("short read") || message.contains("short header read"))
 }
 
+// A singleton uses an equality seek; TEXT IN can fall back to scans in fsqlite.
+fn bound_issue_id_predicate(count: usize) -> String {
+    if count == 1 {
+        "= ?".to_string()
+    } else {
+        format!("IN ({})", vec!["?"; count].join(", "))
+    }
+}
+
+/// The linked children and direct prerequisites that control issue closure.
+#[derive(Debug, Default)]
+pub(crate) struct CloseGuard {
+    pub(crate) total_children: usize,
+    pub(crate) closed_children: usize,
+    pub(crate) blockers: Vec<String>,
+}
+
+impl CloseGuard {
+    pub(crate) const fn eligible_for_epic_close(&self) -> bool {
+        self.total_children > 0
+            && self.total_children == self.closed_children
+            && self.blockers.is_empty()
+    }
+}
+
 /// Filter options for listing issues.
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::struct_excessive_bools)]
@@ -24381,6 +24486,22 @@ impl crate::validation::DependencyStore for SqliteStorage {
     ) -> std::result::Result<bool, crate::error::BeadsError> {
         Self::check_parent_child_cycle(&self.conn, child_id, parent_id, true)
     }
+}
+
+fn validated_transition_comment<'a>(
+    issue_id: &str,
+    actor: &str,
+    update: &'a IssueUpdate,
+) -> Result<Option<&'a str>> {
+    // Reclaim transitions record their own audit comment.
+    if update.reclaim.is_some() {
+        return Ok(None);
+    }
+    let comment = update.transition_comment.as_deref().map(str::trim);
+    if let Some(text) = comment {
+        validate_new_comment(issue_id, actor, text)?;
+    }
+    Ok(comment)
 }
 
 fn validate_new_comment(issue_id: &str, author: &str, text: &str) -> Result<()> {
@@ -28746,6 +28867,22 @@ required_fields:
             status: Some(Status::Closed),
             ..IssueUpdate::default()
         };
+        // The epic dry run checks the same transition without committing the
+        // drain or the pending expiry observation.
+        storage
+            .preview_close_workflow(&[("bd-exp-active".to_owned(), drain.clone())], "tester")
+            .unwrap();
+        assert_eq!(
+            storage.get_issue("bd-exp-active").unwrap().unwrap().status,
+            Status::InProgress
+        );
+        assert!(
+            storage
+                .list_capacity_exemptions(Some("bd-exp-hotfix"))
+                .unwrap()[0]
+                .ended_at
+                .is_none()
+        );
         storage
             .update_issue("bd-exp-active", &drain, "tester")
             .unwrap();
@@ -47410,9 +47547,8 @@ required_fields:
 
     #[test]
     fn open_linked_children_are_the_links_close_counts_for_any_parent_type() {
-        // GitHub #618: the MCP close tool refuses on these, matching the
-        // `get_epic_counts()` check of `br close`. The parent is a task, so the
-        // epic-only `child-open` blocker does not cover it.
+        // A linked child holds a task open too (#618). Detached dot IDs,
+        // completed children and informational edges never block closure.
         let mut storage = SqliteStorage::open_memory().unwrap();
         let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
         let mut closed = make_issue(
@@ -47476,6 +47612,23 @@ required_fields:
             storage.add_dependency(child, "bd-task", kind, "t").unwrap();
         }
 
+        storage
+            .add_dependency("bd-task", "bd-task.2", "waits-for", "t")
+            .unwrap();
+        storage.mark_blocked_cache_stale().unwrap();
+        let guards = storage
+            .get_close_guards(&["bd-task", "bd-task", "bd-task.1"])
+            .unwrap();
+        let guard = &guards["bd-task"];
+        assert_eq!((guard.total_children, guard.closed_children), (3, 1));
+        assert_eq!(guard.blockers, ["bd-elsewhere", "bd-task.1", "bd-task.2"]);
+        assert_eq!(
+            storage.get_close_blockers("bd-task").unwrap(),
+            guard.blockers
+        );
+        assert!(!guard.eligible_for_epic_close());
+        assert!(!guards.contains_key("bd-task.1"));
+        assert!(storage.blocked_cache_marked_stale().unwrap());
         assert_eq!(
             storage.get_open_linked_children("bd-task").unwrap(),
             vec!["bd-elsewhere".to_string(), "bd-task.1".to_string()]

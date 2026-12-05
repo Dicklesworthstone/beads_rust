@@ -11,6 +11,7 @@ use chrono::Utc;
 use crossterm::style::Stylize;
 use rich_rust::prelude::*;
 use serde::Serialize;
+use std::collections::{BTreeMap, HashSet};
 
 /// Execute the epic command.
 ///
@@ -116,6 +117,8 @@ struct CloseEligibleResult {
     count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<crate::close_policy::WorkflowCapacityWarning>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    unlinked_dot_children: BTreeMap<String, Vec<String>>,
 }
 
 fn execute_close_eligible(
@@ -132,81 +135,70 @@ fn execute_close_eligible(
     let storage = &mut storage_ctx.storage;
     let mut epics = load_epic_statuses(storage)?;
     epics.retain(|e| e.eligible_for_close);
+    let updates = epic_close_updates(&epics, args.transition_comment.as_deref());
+    let refusals = close_policy_refusals_for_epics(&beads_dir, storage, &epics, &actor, args)?;
+    let unlinked = unlinked_children_for_batch(storage, &epics)?;
 
     if args.dry_run {
-        let refusals = close_policy_refusals_for_epics(&beads_dir, storage, &epics, &actor, args)?;
-        emit_close_eligible_dry_run(&epics, &refusals, ctx);
-        return Ok(());
-    }
-
-    if epics.is_empty() {
-        if ctx.is_toon() {
-            let result = CloseEligibleResult {
-                closed: Vec::new(),
-                count: 0,
-                warnings: Vec::new(),
-            };
-            ctx.toon(&result);
-        } else if ctx.is_json() {
-            let result = CloseEligibleResult {
-                closed: Vec::new(),
-                count: 0,
-                warnings: Vec::new(),
-            };
-            ctx.json_pretty(&result);
-        } else if ctx.is_quiet() {
-            return Ok(());
-        } else if matches!(ctx.mode(), OutputMode::Rich) {
-            render_no_eligible_rich(ctx);
+        if refusals.is_empty() {
+            storage.preview_close_workflow(&updates, &actor)?;
         } else {
-            println!("No epics eligible for closure");
+            // The write is atomic. Even a row that passes its own policy
+            // checks will stay open when another epic refuses the batch.
+            for epic in &mut epics {
+                epic.eligible_for_close = false;
+            }
         }
+        emit_close_eligible_dry_run(&epics, &refusals, &unlinked, ctx);
         return Ok(());
     }
 
-    let now = Utc::now();
-    let reason = ELIGIBLE_EPIC_CLOSE_REASON;
-    enforce_close_policy_for_epics(&beads_dir, storage, &epics, &actor, args)?;
-    let closed_ids = close_eligible_epics_atomically(
-        storage,
-        &epics,
-        &actor,
-        now,
-        reason,
-        args.transition_comment.as_deref(),
-    )?;
-    let capacity_warnings = storage.take_capacity_warnings();
-
-    storage_ctx.flush_no_db_if_dirty()?;
+    if let Some(refusal) = refusals.into_iter().next() {
+        return Err(BeadsError::PolicyViolation {
+            issue_id: refusal.issue_id,
+            summary: refusal.summary,
+            violations: refusal.violations,
+        });
+    }
+    if !updates.is_empty() {
+        storage.update_issues_atomically(&updates, &actor)?;
+    }
+    let result = CloseEligibleResult {
+        count: updates.len(),
+        closed: updates.into_iter().map(|(id, _)| id).collect(),
+        warnings: storage.take_capacity_warnings(),
+        unlinked_dot_children: unlinked,
+    };
+    if result.count > 0 {
+        storage_ctx.flush_no_db_if_dirty()?;
+    }
 
     if ctx.is_toon() {
-        let result = CloseEligibleResult {
-            closed: closed_ids.clone(),
-            count: closed_ids.len(),
-            warnings: capacity_warnings.clone(),
-        };
         ctx.toon(&result);
     } else if ctx.is_json() {
-        let result = CloseEligibleResult {
-            closed: closed_ids.clone(),
-            count: closed_ids.len(),
-            warnings: capacity_warnings.clone(),
-        };
         ctx.json_pretty(&result);
     } else if ctx.is_quiet() {
         return Ok(());
-    } else if matches!(ctx.mode(), OutputMode::Rich) {
-        render_close_result_rich(&closed_ids, ctx);
-        for warning in &capacity_warnings {
-            ctx.warning(&warning.to_string());
-        }
     } else {
-        println!("✓ Closed {} epic(s)", closed_ids.len());
-        for id in &closed_ids {
-            println!("  - {}", format_epic_id(id, false));
+        if matches!(ctx.mode(), OutputMode::Rich) {
+            if result.closed.is_empty() {
+                render_no_eligible_rich(ctx);
+            } else {
+                render_close_result_rich(&result.closed, ctx);
+            }
+        } else if result.closed.is_empty() {
+            println!("No epics eligible for closure");
+        } else {
+            println!("✓ Closed {} epic(s)", result.count);
+            for id in &result.closed {
+                println!("  - {}", format_epic_id(id, false));
+            }
         }
-        for warning in &capacity_warnings {
+        for warning in &result.warnings {
             ctx.warning(&warning.to_string());
+        }
+        for (id, children) in &result.unlinked_dot_children {
+            ctx.warning(&super::close::unlinked_dot_children_warning(id, children));
         }
     }
     Ok(())
@@ -219,31 +211,37 @@ fn execute_close_eligible(
 fn emit_close_eligible_dry_run(
     epics: &[EpicStatus],
     refusals: &[EpicPolicyRefusal],
+    unlinked: &BTreeMap<String, Vec<String>>,
     ctx: &OutputContext,
 ) {
-    let rows: Vec<DryRunEpicRow<'_>> = epics
-        .iter()
-        .map(|epic_status| {
-            let refusal = refusals
-                .iter()
-                .find(|refusal| refusal.issue_id == epic_status.epic.id);
-            DryRunEpicRow {
-                status: epic_status,
-                policy_summary: refusal.map(|refusal| refusal.summary.clone()),
-                policy_violations: refusal
-                    .map(|refusal| refusal.violations.clone())
-                    .unwrap_or_default(),
-            }
-        })
-        .collect();
-    if ctx.is_toon() {
-        ctx.toon(&rows);
-    } else if ctx.is_json() {
-        ctx.json_pretty(&rows);
-    } else if ctx.is_quiet() {
+    if ctx.is_toon() || ctx.is_json() {
+        let rows: Vec<_> = epics
+            .iter()
+            .map(|epic_status| {
+                let refusal = refusals
+                    .iter()
+                    .find(|refusal| refusal.issue_id == epic_status.epic.id);
+                DryRunEpicRow {
+                    status: epic_status,
+                    unlinked_dot_children: unlinked.get(&epic_status.epic.id).map(Vec::as_slice),
+                    policy_summary: refusal.map(|refusal| refusal.summary.as_str()),
+                    policy_violations: refusal.map(|refusal| refusal.violations.as_slice()),
+                }
+            })
+            .collect();
+        if ctx.is_toon() {
+            ctx.toon(&rows);
+        } else {
+            ctx.json_pretty(&rows);
+        }
         return;
-    } else if matches!(ctx.mode(), OutputMode::Rich) {
-        render_dry_run_rich(epics, ctx);
+    }
+    if ctx.is_quiet() {
+        return;
+    }
+    let would_close = if refusals.is_empty() { epics } else { &[] };
+    if matches!(ctx.mode(), OutputMode::Rich) {
+        render_dry_run_rich(would_close, ctx);
         for refusal in refusals {
             ctx.warning(&format!(
                 "close policy would refuse {}: {}",
@@ -251,8 +249,8 @@ fn emit_close_eligible_dry_run(
             ));
         }
     } else {
-        println!("Would close {} epic(s):", epics.len());
-        for epic_status in epics {
+        println!("Would close {} epic(s):", would_close.len());
+        for epic_status in would_close {
             let id = format_epic_id(&epic_status.epic.id, false);
             let title = format_epic_title(&epic_status.epic.title, false);
             println!("  - {id}: {title}");
@@ -265,7 +263,10 @@ fn emit_close_eligible_dry_run(
             );
         }
     }
-    if !refusals.is_empty() && !ctx.is_json() && !ctx.is_toon() && !ctx.is_quiet() {
+    for (id, children) in unlinked {
+        ctx.warning(&super::close::unlinked_dot_children_warning(id, children));
+    }
+    if !refusals.is_empty() {
         println!("The real run would refuse the whole batch; nothing would be closed.");
     }
 }
@@ -273,45 +274,18 @@ fn emit_close_eligible_dry_run(
 /// Close reason recorded on every epic `br epic close-eligible` closes.
 const ELIGIBLE_EPIC_CLOSE_REASON: &str = "All children completed";
 
-/// Evaluate `.beads/policy.yaml` close-policy gates for every epic the batch
-/// would close, exactly as `br close` does (GH #517). The storage chokepoint
-/// in [`close_eligible_epics_atomically`] enforces transition gates, required
-/// fields and capacity, but the close-policy gates (close reason, acceptance
-/// criteria, self-close, typed references, deferred dependents) live only in
-/// `evaluate_close_policy`, so skipping it let this command close epics that
-/// `br close` refuses. There is no bypass flag here, so any violation refuses
-/// the whole batch before anything is mutated, like a `br close` batch.
-fn enforce_close_policy_for_epics(
-    beads_dir: &std::path::Path,
-    storage: &SqliteStorage,
-    epics: &[EpicStatus],
-    actor: &str,
-    args: &EpicCloseEligibleArgs,
-) -> Result<()> {
-    match close_policy_refusals_for_epics(beads_dir, storage, epics, actor, args)?
-        .into_iter()
-        .next()
-    {
-        Some(refusal) => Err(BeadsError::PolicyViolation {
-            issue_id: refusal.issue_id,
-            summary: refusal.summary,
-            violations: refusal.violations,
-        }),
-        None => Ok(()),
-    }
-}
-
 /// One `--dry-run` row: the epic plus the close-policy verdict the real run
-/// would reach for it (GH #517 follow-up). The extra fields are omitted when
-/// the policy admits the epic, so the row is the plain epic status then.
+/// would reach for it (GH #517 follow-up), including any detached-ID advisory.
 #[derive(Debug, Serialize)]
 struct DryRunEpicRow<'a> {
     #[serde(flatten)]
     status: &'a EpicStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
-    policy_summary: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    policy_violations: Vec<crate::close_policy::PolicyViolation>,
+    unlinked_dot_children: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_summary: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_violations: Option<&'a [crate::close_policy::PolicyViolation]>,
 }
 
 /// A close-policy refusal predicted for one epic.
@@ -330,6 +304,9 @@ fn close_policy_refusals_for_epics(
     actor: &str,
     args: &EpicCloseEligibleArgs,
 ) -> Result<Vec<EpicPolicyRefusal>> {
+    if epics.is_empty() {
+        return Ok(Vec::new());
+    }
     let policy_doc = crate::close_policy::load_for_beads_dir(beads_dir)?;
     let policy_active = policy_doc.close_policy.is_active()
         || policy_doc.workflow.gates_enforced()
@@ -366,15 +343,30 @@ fn close_policy_refusals_for_epics(
     Ok(refusals)
 }
 
-fn close_eligible_epics_atomically(
-    storage: &mut SqliteStorage,
+fn unlinked_children_for_batch(
+    storage: &SqliteStorage,
     epics: &[EpicStatus],
-    actor: &str,
-    now: chrono::DateTime<Utc>,
-    reason: &str,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let requested: HashSet<_> = epics.iter().map(|status| status.epic.id.as_str()).collect();
+    let mut unlinked = BTreeMap::new();
+    for status in epics {
+        let id = &status.epic.id;
+        let mut children = storage.get_open_unlinked_dot_notation_children(id)?;
+        children.retain(|child| !requested.contains(child.as_str()));
+        if !children.is_empty() {
+            children.sort();
+            unlinked.insert(id.clone(), children);
+        }
+    }
+    Ok(unlinked)
+}
+
+fn epic_close_updates(
+    epics: &[EpicStatus],
     transition_comment: Option<&str>,
-) -> Result<Vec<String>> {
-    let updates = epics
+) -> Vec<(String, IssueUpdate)> {
+    let now = Utc::now();
+    epics
         .iter()
         .map(|epic_status| {
             (
@@ -382,20 +374,13 @@ fn close_eligible_epics_atomically(
                 IssueUpdate {
                     status: Some(Status::Closed),
                     closed_at: Some(Some(now)),
-                    close_reason: Some(Some(reason.to_string())),
+                    close_reason: Some(Some(ELIGIBLE_EPIC_CLOSE_REASON.to_string())),
                     transition_comment: transition_comment.map(str::to_string),
                     ..Default::default()
                 },
             )
         })
-        .collect::<Vec<_>>();
-
-    // The shared storage chokepoint preflights required fields, transition
-    // gates, and final-state capacity for the entire batch before mutating any
-    // epic. It then records comments, status/close events, and dirty markers in
-    // that same transaction.
-    storage.update_issues_atomically(&updates, actor)?;
-    Ok(updates.into_iter().map(|(id, _)| id).collect())
+        .collect()
 }
 
 fn load_epic_statuses(storage: &SqliteStorage) -> Result<Vec<EpicStatus>> {
@@ -410,18 +395,21 @@ fn load_epic_statuses(storage: &SqliteStorage) -> Result<Vec<EpicStatus>> {
         return Ok(Vec::new());
     }
 
-    let counts = storage.get_epic_counts()?;
+    let ids = epics
+        .iter()
+        .map(|epic| epic.id.as_str())
+        .collect::<Vec<_>>();
+    let mut guards = storage.get_close_guards(&ids)?;
 
     let mut statuses = Vec::new();
     for epic in epics {
-        let (total_children, closed_children) = counts.get(&epic.id).copied().unwrap_or((0, 0));
-        let eligible_for_close = total_children > 0 && closed_children == total_children;
-
+        let guard = guards.remove(&epic.id).unwrap_or_default();
         statuses.push(EpicStatus {
             epic,
-            total_children,
-            closed_children,
-            eligible_for_close,
+            total_children: guard.total_children,
+            closed_children: guard.closed_children,
+            eligible_for_close: guard.eligible_for_epic_close(),
+            close_blockers: guard.blockers,
         });
     }
 
@@ -446,6 +434,13 @@ fn render_epic_status(epic_status: &EpicStatus, use_color: bool) {
             "Eligible for closure".to_string()
         };
         println!("   {line}");
+    } else if !epic_status.close_blockers.is_empty() {
+        println!(
+            "   Blocked by: {}",
+            sanitize_terminal_inline(&super::close::preview_issue_ids(
+                &epic_status.close_blockers
+            ))
+        );
     }
     println!();
 }
@@ -537,6 +532,11 @@ fn render_epic_status_list_rich(epics: &[EpicStatus], ctx: &OutputContext) {
         if epic_status.eligible_for_close {
             content.append("   ");
             content.append_styled("Ready for closure", theme.success.clone());
+            content.append("\n");
+        } else if !epic_status.close_blockers.is_empty() {
+            content.append("   Blocked by: ");
+            let ids = super::close::preview_issue_ids(&epic_status.close_blockers);
+            content.append(sanitize_terminal_inline(&ids).as_ref());
             content.append("\n");
         }
     }
@@ -869,19 +869,16 @@ mod tests {
         );
         storage.set_workflow_capacity_policy(policy);
 
-        let error = close_eligible_epics_atomically(
-            &mut storage,
-            &epics,
-            "tester",
-            Utc::now(),
-            "All children completed",
-            None,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            crate::error::BeadsError::WorkflowCapacityExceeded { .. }
-        ));
+        let updates = epic_close_updates(&epics, None);
+        let preview_error = storage
+            .preview_close_workflow(&updates, "tester")
+            .unwrap_err();
+        let write_error = storage
+            .update_issues_atomically(&updates, "tester")
+            .unwrap_err();
+        for error in [preview_error, write_error] {
+            assert!(matches!(error, BeadsError::WorkflowCapacityExceeded { .. }));
+        }
         for id in ["bd-epic-cap-a", "bd-epic-cap-b"] {
             assert_eq!(storage.get_issue(id).unwrap().unwrap().status, Status::Open);
         }
@@ -896,15 +893,10 @@ mod tests {
         );
         storage.set_workflow_capacity_policy(policy);
 
-        let closed = close_eligible_epics_atomically(
-            &mut storage,
-            &epics,
-            "tester",
-            Utc::now(),
-            "All children completed",
-            None,
-        )
-        .unwrap();
+        storage.preview_close_workflow(&updates, "tester").unwrap();
+        let closed = storage
+            .update_issues_atomically(&updates, "tester")
+            .unwrap();
         assert_eq!(closed.len(), 2);
 
         let warnings = storage.take_capacity_warnings();
