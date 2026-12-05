@@ -993,7 +993,7 @@ fn assert_update_releases_writer_before_output(auto_flush: bool) {
     );
     let receipt: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(receipt.len(), 1);
-    assert_eq!(receipt[0]["id"], "test-update");
+    assert_eq!(receipt[0]["id"], "test-update"); // invariant: fixture-assigned ID, not a generated ID
     assert_eq!(receipt[0]["notes"]["appended"], APPENDED);
     assert_eq!(receipt[0]["notes"]["applied"], true);
     assert_eq!(receipt[0]["notes"]["text"], expected_notes);
@@ -1078,7 +1078,7 @@ fn assert_snapshot_writer_succeeds(disable_fast_open: bool, auto_import: bool) {
     assert_read_has_no_workspace_authority(root, &mut search.0[0]);
     let (issues, _) = finish_snapshot_search(search);
     assert_eq!(issues.len(), 1);
-    assert_eq!(issues[0]["id"], "test-read");
+    assert_eq!(issues[0]["id"], "test-read"); // invariant: fixture-assigned ID, not a generated ID
     assert_eq!(issues[0]["description"], snapshot_search_body());
     assert_eq!(
         issues[0]["notes"],
@@ -1817,7 +1817,7 @@ fn e2e_586_policy_warning_never_acquires_writer_authority() {
     );
     let issues = extract_issues_array(&fs::read_to_string(results).unwrap());
     assert_eq!(issues.len(), 1);
-    assert_eq!(issues[0]["id"], "test-read");
+    assert_eq!(issues[0]["id"], "test-read"); // invariant: fixture-assigned ID, not a generated ID
     assert_eq!(
         issues[0]["notes"], IMPORTED_NOTES,
         "the unrelated writer must not change the explicitly imported issue"

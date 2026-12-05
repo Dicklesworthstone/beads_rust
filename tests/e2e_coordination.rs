@@ -1004,7 +1004,7 @@ mod reclaim {
             assert_eq!(after[field], before[field], "handoff changed {field}");
         }
         assert_handoff_audit(&fixture, actor);
-        assert_eq!(state(&fixture.workspace, "bd-fresh"), other_before);
+        assert_eq!(state(&fixture.workspace, "bd-fresh"), other_before); // invariant: fixture-assigned lookup key, not a generated ID
         let exported = state(&fixture.workspace, ISSUE_ID);
         let exported: Value =
             serde_json::from_str(exported["jsonl_row"].as_str().unwrap()).unwrap();
@@ -1207,7 +1207,7 @@ mod reclaim {
         assert_eq!(error["error"]["code"], "WORKFLOW_CAPACITY_EXCEEDED");
         assert_eq!(error["error"]["context"]["scope"], "assignee");
         assert_eq!(state(&fixture.workspace, ISSUE_ID), before);
-        assert_eq!(state(&fixture.workspace, "bd-fresh"), other_before);
+        assert_eq!(state(&fixture.workspace, "bd-fresh"), other_before); // invariant: fixture-assigned lookup key, not a generated ID
     }
 
     #[test]
@@ -1801,7 +1801,7 @@ mod reclaim {
             "NewAgent"
         );
         assert_handoff_audit(&fixture, "NewAgent");
-        assert_eq!(state(&fixture.workspace, "bd-fresh"), fresh_before);
+        assert_eq!(state(&fixture.workspace, "bd-fresh"), fresh_before); // invariant: fixture-assigned lookup key, not a generated ID
         assert_eq!(
             state(&other.workspace, ISSUE_ID),
             other_before,
@@ -2097,7 +2097,7 @@ mod reclaim {
             "direct_fresh_claim",
         );
         assert_eq!(result.status.code(), Some(4), "{result:?}");
-        assert_eq!(state(&fixture.workspace, "bd-fresh"), fresh_before);
+        assert_eq!(state(&fixture.workspace, "bd-fresh"), fresh_before); // invariant: fixture-assigned lookup key, not a generated ID
     }
 
     #[test]

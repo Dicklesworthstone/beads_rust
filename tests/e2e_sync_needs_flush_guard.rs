@@ -486,7 +486,7 @@ fn implicit_import_refuses_git_revert_until_explicit_resolution() {
             "mutation_after_revert_resolution",
         );
         assert!(!mutation.stderr.contains("AUTO_FLUSH_FAILED"));
-        assert_eq!(jsonl_record(&path, "bd-shared")["status"], expected_status);
+        assert_eq!(jsonl_record(&path, "bd-shared")["status"], expected_status); // invariant: fixture-assigned lookup key, not a generated ID
         assert_eq!(
             show_without_sync(&workspace, "bd-shared", "resolved_local_revision")["status"],
             expected_status
@@ -550,8 +550,8 @@ fn implicit_import_refuses_branch_restoration_without_losing_local_work() {
         "mutation_after_branch_resolution",
     );
     assert!(!mutation.stderr.contains("AUTO_FLUSH_FAILED"));
-    assert_eq!(jsonl_record(&path, "bd-shared")["status"], "closed");
-    assert_eq!(jsonl_record(&path, "bd-reopen")["status"], "open");
+    assert_eq!(jsonl_record(&path, "bd-shared")["status"], "closed"); // invariant: fixture-assigned lookup key, not a generated ID
+    assert_eq!(jsonl_record(&path, "bd-reopen")["status"], "open"); // invariant: fixture-assigned lookup key, not a generated ID
     assert_eq!(
         jsonl_record(&path, &branch_id)["title"],
         "Created only on feature"
@@ -1078,7 +1078,7 @@ fn legacy_retained_tombstone_requires_import_before_disjoint_export() {
             assert!(!first.stderr.contains("AUTO_FLUSH_FAILED"));
             assert_eq!(sync_metadata(&workspace)["jsonl_row_receipt_version"], "3");
             assert_eq!(sync_metadata(&workspace)["jsonl_unimported_source"], "true");
-            assert_eq!(jsonl_record(&path, "bd-shared")["status"], "tombstone");
+            assert_eq!(jsonl_record(&path, "bd-shared")["status"], "tombstone"); // invariant: fixture-assigned lookup key, not a generated ID
         }
         fs::write(&path, []).expect("peer purged retained tombstone and old live rows");
         let witness = sync_witness(&workspace);
@@ -2891,7 +2891,7 @@ fn merge_completes_when_its_export_records_the_first_coverage_warning() {
         &["sync", "--merge", "--force-jsonl", "--json"],
         "merge",
     );
-    assert_eq!(jsonl_record(&path, "bd-shared")["status"], "open");
+    assert_eq!(jsonl_record(&path, "bd-shared")["status"], "open"); // invariant: fixture-assigned lookup key, not a generated ID
     let warnings = coverage_warnings(&workspace).expect("coverage warnings recorded");
     assert!(
         warnings.contains("predates portable workflow history"),

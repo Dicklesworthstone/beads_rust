@@ -130,9 +130,9 @@ fn lint_regex_catches_canonical_violation_inline() {
 }
 
 /// Smoke test that the audit-baseline annotation count hasn't regressed.
-/// Per `docs/audit_id_pinning_2026_05_09.md`, exactly 10 lines in the
-/// codebase carry the `// invariant: ...` annotation as legitimate
-/// exceptions. If this count changes:
+/// Per `docs/audit_id_pinning_2026_05_09.md` and its addenda, exactly 24
+/// lines in the codebase carry the `// invariant: ...` annotation as
+/// legitimate exceptions. If this count changes:
 ///   - Decreased: someone removed an annotation; either fix the test
 ///     (it'll fail the main lint) OR migrate the line to invariant-based
 ///     assertions and update the audit doc.
@@ -164,16 +164,17 @@ fn invariant_annotation_count_matches_2026_05_09_audit_baseline() {
             }
         }
     }
-    // Exactly 12 known-legitimate hits: the 10 from
-    // docs/audit_id_pinning_2026_05_09.md plus the two normalize_value masker
+    // Exactly 24 known-legitimate hits: the 10 from
+    // docs/audit_id_pinning_2026_05_09.md, the two normalize_value masker
     // unit tests in tests/conformance.rs (added 2026-08-04), which assert the
-    // masked form of literal input constants.
+    // masked form of literal input constants, and the twelve fixture lookup
+    // keys and fixture-assigned IDs listed in the audit doc's 2026-12-05
+    // addendum.
     assert_eq!(
-        annotated, 12,
-        "audit baseline drift: expected 12 lines with `// invariant:` annotation \
-         (per docs/audit_id_pinning_2026_05_09.md plus the two conformance \
-         masker unit tests), found {annotated}. If you \
-         intentionally added/removed an annotated exception, update both this \
-         constant and the audit doc."
+        annotated, 24,
+        "audit baseline drift: expected 24 lines with `// invariant:` annotation \
+         (per docs/audit_id_pinning_2026_05_09.md and its addenda), found \
+         {annotated}. If you intentionally added/removed an annotated exception, \
+         update both this constant and the audit doc."
     );
 }
