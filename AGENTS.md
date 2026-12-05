@@ -367,6 +367,8 @@ beads_rust/
 │   ├── close_policy.rs            # Close-time policy gates (policy.yaml)
 │   ├── policy.rs                  # policy.yaml documents (workflow gates, capacity, adaptive policy)
 │   ├── portable_history.rs        # Repository-managed issues.history.jsonl companion
+│   ├── portable_history/
+│   │   └── selective.rs           # Compose a staged Git export pair from validated issue/history sources (`br sync --stage`)
 │   ├── coordination.rs            # br coordination status (stale-claim diagnosis)
 │   ├── health.rs                  # Workspace health vocabulary
 │   ├── inheritance.rs             # Inherited context (BR_INHERITED_CONTEXT)
