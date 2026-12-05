@@ -50,6 +50,7 @@ OK db.sidecars: SHM sidecar at /TMP/.beads/beads.ID-REDACTED is inert beside the
 OK db.read_only_open_observational
 OK schema.tables
 OK schema.columns
+OK schema.runtime
 OK db.recoverable_anomalies
 OK db.null_defaults
 OK sqlite.integrity_check
