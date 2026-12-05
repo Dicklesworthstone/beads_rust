@@ -985,7 +985,8 @@ GitHub #384 acceptance matrix.
 | Variable | Description |
 |----------|-------------|
 | `BEADS_DIR` | Use this `.beads` directory instead of discovering one from the working directory |
-| `BD_DB` / `BD_DATABASE` / `BEADS_DB` | Override database path (checked in that order) |
+| `BD_DB` | Open this database file, like `--db` (`--db` wins). A path inside a `.beads/` directory also selects that workspace |
+| `BD_DATABASE` / `BEADS_DB` | Select a workspace only: `br` uses the `.beads/` directory that contains this path and opens the database that workspace uses anyway (default `.beads/beads.db`), not the file named here. Ignored when `BD_DB` is set, or when the path has no `.beads/` directory in it. To choose the file, use `--db` or `BD_DB` |
 | `BEADS_JSONL` | Override JSONL path (requires `--allow-external-jsonl`) |
 | `BR_OUTPUT_FORMAT` | Force `json` or `toon` output for every command |
 | `TOON_DEFAULT_FORMAT` | Fallback for `BR_OUTPUT_FORMAT` |

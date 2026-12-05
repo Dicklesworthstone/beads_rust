@@ -674,11 +674,17 @@ fn discover_beads_dir_candidate_with_cli_from(
     )
 }
 
-/// Environment variables that select the database, in precedence order.
+/// Environment variables that steer workspace discovery, in precedence order;
+/// the first non-empty one is used.
 ///
+/// A value with a `.beads/` (or `_beads/`) component selects that workspace;
+/// any other value is ignored here. Only `BD_DB` also chooses the database
+/// file (through the environment layer's startup `db` key, see
+/// `resolve_db_override_from_layer`). Under `BD_DATABASE` or `BEADS_DB` the
+/// file is still the one the selected workspace uses anyway (its config or
+/// `metadata.json`, default `beads.db`).
 /// `BD_DB` / `BD_DATABASE` are the historical names carried over from the Go
-/// implementation; `BEADS_DB` is the name the `br` documentation uses and is
-/// accepted as an alias so the documented variable is not inert.
+/// implementation; `BEADS_DB` is accepted as an alias for them.
 pub(crate) const DB_OVERRIDE_ENV_KEYS: [&str; 3] = ["BD_DB", "BD_DATABASE", "BEADS_DB"];
 
 fn startup_db_override_from_env() -> Option<PathBuf> {
