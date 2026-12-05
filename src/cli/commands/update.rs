@@ -4039,6 +4039,15 @@ because downstream tooling links to them.\n\n- [ ] schema migration applied\n\
                 .expect("blocked ids before update")
                 .contains("bd-blocked")
         );
+        // `add_dependency` defers its blocked-cache refresh: the stored cache
+        // is marked stale and readers compute blocked state from the rows.
+        assert!(
+            storage_ctx
+                .storage
+                .blocked_cache_marked_stale()
+                .expect("blocked cache state before update"),
+            "the dependency should leave the blocked cache marked stale"
+        );
 
         storage_ctx
             .storage
@@ -4092,12 +4101,33 @@ because downstream tooling links to them.\n\n- [ ] schema migration applied\n\
                 .and_then(fsqlite_types::SqliteValue::as_text),
             Some("open")
         );
+        // The stored cache never listed the dependent: it was marked stale and
+        // readers computed blocked state from the rows (see above). Readers
+        // still see the dependent blocked only if the rollback kept the
+        // `blocks` edge and that stale marker; a committed cache refresh
+        // would have cleared the marker and dropped the dependent.
         assert_eq!(
             reader
-                .query("SELECT issue_id FROM blocked_issues_cache WHERE issue_id = 'bd-blocked'")
-                .expect("blocked ids after rollback")
+                .query(
+                    "SELECT 1 FROM dependencies WHERE issue_id = 'bd-blocked' \
+                     AND depends_on_id = 'bd-blocker' AND type = 'blocks'"
+                )
+                .expect("blocks edge after rollback")
                 .len(),
             1,
+            "the refused label write must keep the blocks edge"
+        );
+        let cache_state = reader
+            .query_row(
+                "SELECT value FROM metadata WHERE key = 'blocked_cache_state' \
+                 ORDER BY rowid DESC LIMIT 1",
+            )
+            .expect("blocked cache state after rollback");
+        assert_eq!(
+            cache_state
+                .get(0)
+                .and_then(fsqlite_types::SqliteValue::as_text),
+            Some("stale"),
             "the refused label write must roll back the status and leave its dependent blocked"
         );
 
