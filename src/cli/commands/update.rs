@@ -3987,6 +3987,7 @@ because downstream tooling links to them.\n\n- [ ] schema migration applied\n\
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_execute_prepared_route_rolls_back_fields_when_labels_fail() {
         init_test_logging();
         info!("test_execute_prepared_route_rolls_back_fields_when_labels_fail: starting");
