@@ -554,6 +554,24 @@ impl BeadsState {
             Ok(inspection) => return Err(pending_sync_merge_mcp_error(&inspection)),
             Err(err) => return Err(pending_sync_merge_unknown_mcp_error(err)),
         }
+        // The first writer after `br init` records the receipt for the empty
+        // issues.jsonl init wrote, as a CLI writer's startup import does.
+        // Without it this request's export would be published as an
+        // unimported source that every later read refuses. MCP keeps its
+        // other import semantics: a changed JSONL is still never imported here.
+        if crate::sync::jsonl_awaits_first_receipt(&storage, &self.jsonl_path).map_err(to_mcp)? {
+            crate::sync::auto_import_if_stale(
+                &mut storage,
+                &self.beads_dir,
+                &self.jsonl_path,
+                None,
+                self.retention_days,
+                self.allow_external_jsonl,
+                false,
+                false,
+            )
+            .map_err(to_mcp)?;
+        }
         // A peer can publish a gate verdict without changing any issue row.
         // Observe matching companion evidence under the request's existing
         // database and sync locks before admitting protected mutations.

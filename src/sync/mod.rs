@@ -13310,6 +13310,20 @@ pub fn auto_import_probe(
     Ok(probe.jsonl_newer && !probe.empty_untracked)
 }
 
+/// Whether issues.jsonl is still the empty file a fresh `br init` wrote and
+/// this database has never observed: no stored content hash, zero bytes,
+/// nothing pending import. Such a file has no content to import, but a writer
+/// must record its first receipt before exporting over it (CLI writers do so
+/// through their startup auto-import); otherwise the export is published as
+/// an unimported source and every later read refuses.
+///
+/// # Errors
+///
+/// Returns an error if reading JSONL metadata or stored witnesses fails.
+pub fn jsonl_awaits_first_receipt(storage: &SqliteStorage, jsonl_path: &Path) -> Result<bool> {
+    Ok(compute_jsonl_newer_impl(storage, jsonl_path)?.empty_untracked)
+}
+
 fn compute_staleness_impl(
     storage: &SqliteStorage,
     jsonl_path: &Path,
