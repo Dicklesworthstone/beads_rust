@@ -5440,9 +5440,23 @@ pub fn open_storage_with_startup_config_under_write_lock(
     Ok(result)
 }
 
+/// Test shorthand for [`open_sqlite_storage_read_only_beside_writers`] with
+/// the default lock timeout.
+#[cfg(test)]
 pub(crate) fn open_sqlite_storage_read_only(
     beads_dir: &Path,
     db_path: &Path,
+) -> Result<SqliteStorage> {
+    open_sqlite_storage_read_only_beside_writers(beads_dir, db_path, None)
+}
+
+/// Strict observational open of the database family. The caller's lock
+/// timeout bounds the one wait for a writer that changed the family during
+/// the snapshot copy.
+pub(crate) fn open_sqlite_storage_read_only_beside_writers(
+    beads_dir: &Path,
+    db_path: &Path,
+    lock_timeout_ms: Option<u64>,
 ) -> Result<SqliteStorage> {
     // GH #585: observation is an execution contract, not a fast-path
     // preference. A read-only miss must never authorize migration,
@@ -5454,7 +5468,7 @@ pub(crate) fn open_sqlite_storage_read_only(
     with_database_transition_observation(beads_dir, db_path, || {
         validate_sqlite_storage_read_only(
             db_path,
-            SqliteStorage::open_current_read_only_snapshot(db_path),
+            SqliteStorage::open_current_read_only_snapshot_beside_writers(db_path, lock_timeout_ms),
         )
     })
 }
@@ -5573,13 +5587,18 @@ fn validate_sqlite_storage_read_only(
 fn open_strict_sqlite_storage_for_startup(
     beads_dir: &Path,
     db_path: &Path,
+    lock_timeout: Option<u64>,
 ) -> Result<(
     SqliteRecoveryOpenResult,
     Option<Arc<crate::sync::DatabaseFamilyWriteLock>>,
 )> {
     Ok((
         SqliteRecoveryOpenResult {
-            storage: open_sqlite_storage_read_only(beads_dir, db_path)?,
+            storage: open_sqlite_storage_read_only_beside_writers(
+                beads_dir,
+                db_path,
+                lock_timeout,
+            )?,
             auto_rebuilt: false,
             pending_recovery_backup: None,
             recovered_jsonl: None,
@@ -5655,7 +5674,7 @@ fn open_sqlite_storage_for_startup(
     Option<Arc<crate::sync::DatabaseFamilyWriteLock>>,
 )> {
     if options.read_only_storage {
-        return open_strict_sqlite_storage_for_startup(beads_dir, &paths.db_path);
+        return open_strict_sqlite_storage_for_startup(beads_dir, &paths.db_path, lock_timeout);
     }
     if options.recovery_strategy != JsonlRecoveryStrategy::Automatic {
         refuse_incomplete_database_transition(beads_dir, &paths.db_path)?;

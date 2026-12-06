@@ -993,3 +993,145 @@ fn gh615_read_only_env_reads_do_not_import_a_newer_jsonl() {
         vec![vec![SqliteValue::from("Original database title")]],
     );
 }
+
+/// JSONL bytes with one issue's title replaced.
+fn jsonl_with_title(jsonl: &[u8], id: &str, title: &str) -> Vec<u8> {
+    let lines = String::from_utf8_lossy(jsonl)
+        .lines()
+        .map(|line| {
+            let mut issue: Value = serde_json::from_str(line).expect("parse JSONL issue");
+            if issue["id"].as_str() == Some(id) {
+                issue["title"] = json!(title);
+            }
+            issue.to_string()
+        })
+        .collect::<Vec<_>>();
+    format!("{}\n", lines.join("\n")).into_bytes()
+}
+
+/// A writer publishes issues.jsonl and only then commits the hash that matches
+/// it, holding the JSONL-family authority across both. A read that probes in
+/// that window must wait for the writer and serve the settled family, not
+/// refuse with "requires import". It still refuses when JSONL is newer after
+/// the writer is gone, and reports the held lock when the writer outlives
+/// `--lock-timeout`. None of these reads imports or writes a file.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn read_waits_out_an_in_flight_jsonl_publication_instead_of_refusing() {
+    let workspace = BrWorkspace::new();
+    run_success(
+        &workspace,
+        &["init", "--prefix", "inflight"],
+        "inflight_init",
+    );
+    let id = create_issue(&workspace, &["create", "Settled title"], "inflight_seed");
+    let beads_dir = workspace.root.join(".beads");
+    let jsonl_path = beads_dir.join("issues.jsonl");
+    let settled = fs::read(&jsonl_path).expect("settled JSONL");
+    let published = jsonl_with_title(&settled, &id, "Published before its hash");
+    assert_ne!(settled, published);
+    // Publish the way writers do: a complete sibling file renamed into place.
+    let publish = |bytes: &[u8]| {
+        let staged = workspace.root.join("inflight-publication.tmp");
+        fs::write(&staged, bytes).expect("stage JSONL");
+        fs::rename(&staged, &jsonl_path).expect("publish JSONL");
+    };
+    let show_title = |run: &BrRun| -> String {
+        let shown: Value = serde_json::from_str(&run.stdout).expect("show JSON");
+        shown[0]["title"].as_str().expect("title").to_string()
+    };
+
+    // 1. The writer settles back to the state the database records: the
+    // waiting read serves it, no earlier than the writer let go.
+    let writer =
+        beads_rust::sync::blocking_jsonl_family_write_lock_with_timeout(&jsonl_path, Some(5_000))
+            .expect("hold the JSONL-family authority as a writer");
+    publish(&published);
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            run_br(
+                &workspace,
+                ["show", id.as_str(), "--json"],
+                "inflight_read_waits",
+            )
+        });
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !reader.is_finished(),
+            "the read finished while the writer still held its JSONL publication: {:?}",
+            reader
+                .join()
+                .map(|run| (run.status, run.stdout, run.stderr))
+        );
+        publish(&settled);
+        let before = regular_file_evidence(&beads_dir);
+        drop(writer);
+        let run = reader.join().expect("reader thread");
+        assert_success(&run, "inflight_read_waits");
+        assert!(run.duration >= Duration::from_millis(1_000), "{run:?}");
+        assert_eq!(show_title(&run), "Settled title");
+        assert_eq!(
+            regular_file_evidence(&beads_dir),
+            before,
+            "the waiting read changed .beads"
+        );
+    });
+
+    // 2. JSONL is still newer once the writer is gone: the read refuses
+    // exactly as it does without a writer.
+    let writer =
+        beads_rust::sync::blocking_jsonl_family_write_lock_with_timeout(&jsonl_path, Some(5_000))
+            .expect("hold the JSONL-family authority again");
+    publish(&published);
+    let before = regular_file_evidence(&beads_dir);
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            run_br(
+                &workspace,
+                ["show", id.as_str(), "--json"],
+                "inflight_read_still_stale",
+            )
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        drop(writer);
+        let run = reader.join().expect("reader thread");
+        assert_eq!(run.status.code(), Some(6), "{run:?}");
+        let error: Value = serde_json::from_str(&run.stdout).expect("structured refusal");
+        assert_eq!(error["error"]["code"], "SYNC_CONFLICT");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("br sync --import-only")),
+            "{error}"
+        );
+    });
+    assert_eq!(regular_file_evidence(&beads_dir), before);
+
+    // 3. A writer that outlives --lock-timeout is reported as the held lock
+    // (retryable), not as JSONL that needs an import.
+    publish(&settled);
+    let writer =
+        beads_rust::sync::blocking_jsonl_family_write_lock_with_timeout(&jsonl_path, Some(5_000))
+            .expect("hold the JSONL-family authority a third time");
+    publish(&published);
+    let before = regular_file_evidence(&beads_dir);
+    let run = run_br(
+        &workspace,
+        ["--lock-timeout", "300", "show", id.as_str(), "--json"],
+        "inflight_read_times_out",
+    );
+    drop(writer);
+    assert!(!run.status.success(), "{run:?}");
+    let error: Value = serde_json::from_str(&run.stdout).expect("structured timeout");
+    assert_eq!(error["error"]["code"], "DATABASE_LOCKED", "{error}");
+    assert_eq!(error["error"]["retryable"], true, "{error}");
+    assert_eq!(regular_file_evidence(&beads_dir), before);
+
+    publish(&settled);
+    let run = run_success(
+        &workspace,
+        &["show", id.as_str(), "--json"],
+        "inflight_read_after_writers",
+    );
+    assert_eq!(show_title(&run), "Settled title");
+}

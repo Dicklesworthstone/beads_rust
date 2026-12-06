@@ -3059,6 +3059,42 @@ impl SqliteStorage {
         }
     }
 
+    /// [`Self::open_current_read_only_snapshot`] for a read that runs beside
+    /// writers. A writer that changes the family while it is being copied
+    /// makes the capture refuse (a `SyncConflict`, never a mixed copy). Wait
+    /// once, bounded by `lock_timeout_ms`, for shared holds on the family's
+    /// writer authorities and capture again while holding them; the second
+    /// verdict stands. Without an authority to wait on the first refusal
+    /// stands. Capture writes nothing in the original family either way.
+    pub(crate) fn open_current_read_only_snapshot_beside_writers(
+        path: &Path,
+        lock_timeout_ms: Option<u64>,
+    ) -> Result<Option<Self>> {
+        let captured = match Self::capture_read_only_snapshot(path) {
+            Err(error @ BeadsError::SyncConflict { .. }) => {
+                tracing::debug!(
+                    target: "br::read_snapshot",
+                    database = %path.display(),
+                    error = %error,
+                    "read snapshot raced a writer; waiting for it and capturing once more"
+                );
+                let Some(barrier) =
+                    crate::sync::wait_for_in_flight_writers(path, None, lock_timeout_ms)?
+                else {
+                    return Err(error);
+                };
+                let captured = Self::capture_read_only_snapshot(path);
+                drop(barrier);
+                captured?
+            }
+            captured => captured?,
+        };
+        match captured {
+            Some(snapshot) => snapshot.open(),
+            None => Ok(None),
+        }
+    }
+
     /// Capture and verify every source-family member before opening any
     /// engine connection. Once this returns, the copy is independent of
     /// later source mutations or replacement, so source authority is no

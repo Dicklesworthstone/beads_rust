@@ -703,6 +703,44 @@ fn run(mut cli: Cli, json_error_mode: bool) -> Result<i32> {
             ),
             None => Ok(false),
         };
+        // A writer publishes issues.jsonl before it commits the hash that
+        // matches it. A strict read that lands between the two waits for the
+        // writer and observes the family once more instead of refusing; it
+        // still never imports, refreshes witnesses, or creates a file.
+        let import_probe = if ctx.overrides.read_only_storage
+            && write_lock.is_none()
+            && matches!(import_probe, Ok(true))
+        {
+            match reprobe_read_after_in_flight_writer(
+                &mut storage_result,
+                paths,
+                &ctx.overrides,
+                allow_external_jsonl,
+                inspect_pending_merge_in_preopened_read,
+                ctx.write_lock_timeout(),
+            ) {
+                Ok(ReadAfterWriterReprobe::Stale) => Ok(true),
+                Ok(ReadAfterWriterReprobe::Current) => Ok(false),
+                Ok(ReadAfterWriterReprobe::Pending(pending)) => {
+                    match pending {
+                        Ok(state) => deferred_pending_merge_warning = Some(state),
+                        Err(error) => deferred_pending_merge_inspection_error = Some(error),
+                    }
+                    force_pending_merge_read_only_overrides(&mut overrides);
+                    force_pending_merge_read_only_overrides(&mut ctx.overrides);
+                    Ok(false)
+                }
+                Err(BeadsError::ShuttingDown) => {
+                    let Some(exit_code) = beads_rust::shutdown::exit_code() else {
+                        return Err(BeadsError::ShuttingDown);
+                    };
+                    return Ok(exit_code);
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            import_probe
+        };
         let mut should_attempt_auto_import = resolve_auto_import_probe(
             import_probe,
             ctx.overrides.read_only_storage,
@@ -1926,6 +1964,77 @@ fn inspect_pending_sync_merge_for_startup_under_authority(
         return Ok(None);
     }
     commands::doctor::inspect_pending_sync_merge_under_authority(db_path, authority)
+}
+
+/// What a strict read sees once the writer it overlapped has finished.
+#[derive(Debug)]
+enum ReadAfterWriterReprobe {
+    /// The settled family matches its JSONL: serve the read.
+    Current,
+    /// No writer authority to wait on, or JSONL is still newer: refuse.
+    Stale,
+    /// A pending sync-merge receipt, or an error inspecting it, appeared in the
+    /// reopened family: serve read-only with the pending warning, as startup does.
+    Pending(Result<commands::doctor::PendingSyncMergeState>),
+}
+
+/// Wait for the writers of this family (shared holds on its database-family
+/// and JSONL-family authorities, bounded by `lock_timeout`), then reopen the
+/// strict read-only storage and probe JSONL freshness once more while still
+/// holding them, so no writer can be mid-publication during that look.
+/// The holds end before this returns, before any query runs.
+fn reprobe_read_after_in_flight_writer(
+    storage_result: &mut Option<config::OpenStorageResult>,
+    paths: &config::ConfigPaths,
+    overrides: &config::CliOverrides,
+    allow_external_jsonl: bool,
+    inspect_pending_merge: bool,
+    lock_timeout: Option<u64>,
+) -> Result<ReadAfterWriterReprobe> {
+    let Some(barrier) = beads_rust::sync::wait_for_in_flight_writers(
+        &paths.db_path,
+        Some(&paths.jsonl_path),
+        lock_timeout,
+    )?
+    else {
+        return Ok(ReadAfterWriterReprobe::Stale);
+    };
+    tracing::debug!(
+        target: "br::startup",
+        database = %paths.db_path.display(),
+        "Read overlapped a JSONL publication; observing the settled family once more"
+    );
+    let frozen_startup = storage_result
+        .as_ref()
+        .map(config::OpenStorageResult::retained_startup_config)
+        .ok_or_else(|| BeadsError::SyncConflict {
+            message: "Read-only storage disappeared before its post-writer reopen".to_string(),
+        })?;
+    drop(storage_result.take());
+    let reopened = storage_result.insert(config::open_storage_with_startup_config(
+        frozen_startup,
+        overrides,
+        false,
+    )?);
+    if inspect_pending_merge {
+        match commands::doctor::inspect_pending_sync_merge_in_storage(&reopened.storage) {
+            Ok(None) => {}
+            Ok(Some(state)) => return Ok(ReadAfterWriterReprobe::Pending(Ok(state))),
+            Err(error) => return Ok(ReadAfterWriterReprobe::Pending(Err(error))),
+        }
+    }
+    let stale = auto_import_probe(
+        &reopened.storage,
+        &paths.beads_dir,
+        &paths.jsonl_path,
+        allow_external_jsonl,
+    )?;
+    drop(barrier);
+    Ok(if stale {
+        ReadAfterWriterReprobe::Stale
+    } else {
+        ReadAfterWriterReprobe::Current
+    })
 }
 
 #[derive(Debug)]

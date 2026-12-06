@@ -476,7 +476,11 @@ impl BeadsState {
     /// Returns an error if storage cannot be opened.
     pub fn open_read_storage(&self) -> crate::Result<SqliteStorage> {
         let policy = crate::close_policy::load_for_beads_dir(&self.beads_dir)?;
-        let mut storage = config::open_sqlite_storage_read_only(&self.beads_dir, &self.db_path)?;
+        let mut storage = config::open_sqlite_storage_read_only_beside_writers(
+            &self.beads_dir,
+            &self.db_path,
+            self.write_lock_timeout_ms,
+        )?;
         storage.set_workflow_policy(policy.workflow);
         Ok(storage)
     }
