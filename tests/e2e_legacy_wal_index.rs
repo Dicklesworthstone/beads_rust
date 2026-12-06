@@ -8,9 +8,9 @@
 //! Running 0.6.0 again after a newer br leaves the same kind of index: one
 //! whose salts describe a WAL generation 0.6.0 has since restarted.
 //!
-//! Ordinary commands must rebuild such an index (main and WAL untouched,
-//! pre-state retained) and keep working; explicit read-only invocations must
-//! read without writing the live family.
+//! Ordinary writing commands must rebuild such an index (main and WAL
+//! untouched, pre-state retained) and keep working; reads, which are
+//! observational since GH #585/#586, must read without writing the live family.
 
 // Automatic index recovery runs only where the engine maps `-shm` and the
 // quarantine lock exists (STARTUP_WAL_INDEX_RECOVERY).
@@ -86,9 +86,16 @@ fn listed_titles(workspace: &BrWorkspace, args: &[&str], label: &str) -> Vec<Str
 }
 
 fn assert_recovers(workspace: &BrWorkspace, label: &str) {
-    let main_before = fs::read(beads_file(workspace, "beads.db")).expect("main");
-    let wal_before = fs::read(beads_file(workspace, "beads.db-wal")).expect("wal");
+    let family = || {
+        ["beads.db", "beads.db-wal", "beads.db-shm"]
+            .map(|name| fs::read(beads_file(workspace, name)).expect("family member"))
+    };
+    let before = family();
+    let [main_before, wal_before, _] = before.clone();
 
+    // Since GH #585/#586 reads are observational: `ready` reads around the
+    // index through a private snapshot, recovers nothing and changes no live
+    // byte. The first writing command is the one that rebuilds the index.
     let ready = run_br(workspace, ["ready"], &format!("{label}_ready"));
     assert!(
         ready.status.success(),
@@ -105,6 +112,32 @@ fn assert_recovers(workspace: &BrWorkspace, label: &str) {
         ready.stdout.contains(KEPT_TITLE),
         "{label}: {}",
         ready.stdout
+    );
+    assert_eq!(
+        migration_run_count(workspace),
+        0,
+        "{label}: reads never recover"
+    );
+    assert!(
+        family() == before,
+        "{label}: a read changed the live family"
+    );
+
+    let create = run_br(
+        workspace,
+        ["create", "written after the upgrade"],
+        &format!("{label}_create"),
+    );
+    assert!(
+        create.status.success(),
+        "{label}: the first write must succeed after the upgrade: stdout={} stderr={}",
+        create.stdout,
+        create.stderr
+    );
+    assert!(
+        !format!("{}{}", create.stdout, create.stderr).contains("recovery in progress"),
+        "{label}: {}",
+        create.stderr
     );
     assert_eq!(
         migration_run_count(workspace),
@@ -132,8 +165,8 @@ fn assert_recovers(workspace: &BrWorkspace, label: &str) {
     // Rebuilt once: later commands neither fail nor copy the family again.
     let create = run_br(
         workspace,
-        ["create", "written after the upgrade"],
-        &format!("{label}_create"),
+        ["create", "written after the rebuild"],
+        &format!("{label}_create_again"),
     );
     assert!(create.status.success(), "{label}: {}", create.stderr);
     let titles = listed_titles(workspace, &["list", "--all", "--json"], label);
@@ -142,6 +175,12 @@ fn assert_recovers(workspace: &BrWorkspace, label: &str) {
         titles
             .iter()
             .any(|title| title == "written after the upgrade"),
+        "{titles:?}"
+    );
+    assert!(
+        titles
+            .iter()
+            .any(|title| title == "written after the rebuild"),
         "{titles:?}"
     );
     assert_eq!(

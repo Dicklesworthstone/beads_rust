@@ -644,6 +644,11 @@ fn corrupt_wal_and_live_peer_refuse_before_live_index_quarantine() {
 /// GH #532: a peer lease must refuse before creating a failure receipt, then
 /// allow automatic recovery on the next invocation after the peer leaves.
 /// Use committed WAL-only records, not the header-only fast-path fixture.
+///
+/// Since GH #585/#586 reads are observational and never run startup
+/// recovery: they read behind the poisoned index through a private snapshot,
+/// with or without a peer. So writing commands carry the recovery attempts
+/// here, and the read is checked to leave the live family alone.
 #[test]
 fn sole_opener_contention_does_not_latch_startup_recovery_532() {
     if isolated_test("sole_opener_contention_does_not_latch_startup_recovery_532") {
@@ -655,10 +660,21 @@ fn sole_opener_contention_does_not_latch_startup_recovery_532() {
     let peer = beads_rust::sync::DatabaseOpenerLease::register(&db).unwrap();
     let before = protected_payload(&workspace);
     assert!(recovery_runs(&workspace).is_empty());
+    let read = succeeds(&workspace, &["list", "--json"], "held_opener_read_532");
+    let issues = read["issues"].as_array().expect("issue list");
+    assert_eq!(issues.len(), 3);
+    assert!(issues.iter().all(|issue| issue["title"] == WAL_ONLY_TITLE));
+    let id = issues[0]["id"].as_str().expect("issue id").to_owned();
+    assert_eq!(protected_payload(&workspace), before);
+    assert_eq!(
+        fs::read(db.with_file_name("beads.db-shm")).unwrap(),
+        poisoned
+    );
+    assert!(recovery_runs(&workspace).is_empty());
     for attempt in 0..3 {
         let run = run_br(
             &workspace,
-            ["list", "--json"],
+            ["create", "must wait for the sole opener", "--json"],
             &format!("held_opener_532_{attempt}"),
         );
         let error = format!("{}{}", run.stdout, run.stderr);
@@ -675,7 +691,20 @@ fn sole_opener_contention_does_not_latch_startup_recovery_532() {
     drop(peer);
 
     // No explicit recover, receipt removal, or sidecar replacement intervenes.
-    let list = succeeds(&workspace, &["list", "--json"], "released_opener_532");
+    // The next writing command recovers; it leaves titles and count alone.
+    // Since #585 a read refuses while JSONL awaits import, and this fixture's
+    // records were never exported, so the rest of the test keeps JSONL out.
+    let quiet = ["--json", "--no-auto-import", "--no-auto-flush"];
+    succeeds(
+        &workspace,
+        &[&["update", id.as_str(), "--priority", "1"][..], &quiet[..]].concat(),
+        "released_opener_update_532",
+    );
+    let list = succeeds(
+        &workspace,
+        &[&["list"][..], &quiet[..]].concat(),
+        "released_opener_532",
+    );
     let issues = list["issues"].as_array().expect("issue list");
     assert_eq!(issues.len(), 3);
     assert!(issues.iter().all(|issue| issue["title"] == WAL_ONLY_TITLE));
@@ -690,10 +719,14 @@ fn sole_opener_contention_does_not_latch_startup_recovery_532() {
 
     let created = succeeds(
         &workspace,
-        &["create", "after sole opener release", "--json"],
+        &[&["create", "after sole opener release"][..], &quiet[..]].concat(),
         "released_opener_create_532",
     );
-    let listed = succeeds(&workspace, &["list", "--json"], "released_opener_final_532");
+    let listed = succeeds(
+        &workspace,
+        &[&["list"][..], &quiet[..]].concat(),
+        "released_opener_final_532",
+    );
     let issues = listed["issues"].as_array().expect("issue list");
     assert_eq!(issues.len(), 4);
     assert!(issues.iter().any(|issue| issue["id"] == created["id"]));
@@ -710,6 +743,11 @@ fn sole_opener_contention_does_not_latch_startup_recovery_532() {
 /// GH #532 must not disable the incident latch for actual byte damage. Real
 /// startup must retain one complete backup and refuse later reads AND writes
 /// over the same corrupt family without accumulating copies or losing evidence.
+///
+/// Since GH #585/#586 only writing commands run startup recovery, so a write
+/// meets the damage first and later writes meet the latch. Reads are
+/// observational: they never run or consult recovery, and they refuse the
+/// corrupt WAL through their private snapshot instead.
 #[test]
 fn deterministic_recovery_failure_still_latches_without_new_copies_532() {
     if isolated_test("deterministic_recovery_failure_still_latches_without_new_copies_532") {
@@ -722,7 +760,11 @@ fn deterministic_recovery_failure_still_latches_without_new_copies_532() {
     wal[48] ^= 1; // First frame checksum; keep the valid WAL header intact.
     fs::write(&wal_path, wal).unwrap();
     let before = protected_payload(&workspace);
-    let first = run_br(&workspace, ["list", "--json"], "bad_wal_532");
+    let first = run_br(
+        &workspace,
+        ["create", "must remain refused", "--json"],
+        "bad_wal_532",
+    );
     let error = format!("{}{}", first.stdout, first.stderr);
     assert!(!first.status.success(), "{error}");
     assert!(error.contains("checksum"), "{error}");
@@ -746,6 +788,7 @@ fn deterministic_recovery_failure_still_latches_without_new_copies_532() {
     assert_eq!(retained[2], before[2]);
     assert_eq!(retained[3].as_ref(), Some(&poisoned));
     for (attempt, args) in [
+        &["create", "must remain refused", "--json"][..],
         &["list", "--json"][..],
         &["create", "must remain refused", "--json"][..],
         &["list", "--json"][..],
@@ -755,11 +798,19 @@ fn deterministic_recovery_failure_still_latches_without_new_copies_532() {
     {
         let run = run_br(&workspace, args, &format!("bad_wal_retry_532_{attempt}"));
         let error = format!("{}{}", run.stdout, run.stderr);
-        assert_eq!(run.status.code(), Some(6), "{error}");
-        assert!(
-            error.contains("already failed for this exact database family"),
-            "{error}"
-        );
+        if args[0] == "list" {
+            // Observational (GH #585/#586): the read's private snapshot
+            // refuses the same damage; it neither runs nor consults recovery.
+            assert!(!run.status.success(), "{error}");
+            assert!(error.contains("checksum"), "{error}");
+            assert!(!error.contains(WAL_ONLY_TITLE), "{error}");
+        } else {
+            assert_eq!(run.status.code(), Some(6), "{error}");
+            assert!(
+                error.contains("already failed for this exact database family"),
+                "{error}"
+            );
+        }
         assert_eq!(recovery_runs(&workspace), runs, "no new recovery runs");
         assert_eq!(fs::read(&failure_path).unwrap(), failure_bytes);
         assert_eq!(
@@ -817,10 +868,15 @@ fn poisoned_index_with_prior_index_damage_recovers_then_reindexes() {
     let poisoned = poison_index(&workspace);
     let before = protected_payload(&workspace);
 
-    // Automatic startup recovery (an ordinary command that may auto-import)
-    // still refuses to run on damaged indexes, but now names the path out
-    // and touches nothing live.
-    let list = run_br(&workspace, ["list", "--json"], "damaged_list_refused");
+    // Automatic startup recovery (an ordinary writing command; reads are
+    // observational since GH #585/#586 and never run it) still refuses to
+    // run on damaged indexes, but now names the path out and touches
+    // nothing live.
+    let list = run_br(
+        &workspace,
+        ["create", "refused behind damaged indexes", "--json"],
+        "damaged_list_refused",
+    );
     assert!(!list.status.success());
     let error = format!("{}{}", list.stdout, list.stderr);
     assert!(error.contains("corrupt indexes"), "{error}");
@@ -951,7 +1007,12 @@ fn poisoned_index_with_rows_missing_from_their_table_warns_before_reindex() {
     poison_index(&workspace);
     let before = protected_payload(&workspace);
 
-    let list = run_br(&workspace, ["list", "--json"], "lost_row_list_refused");
+    // A writing command: only writes run startup recovery (GH #585/#586).
+    let list = run_br(
+        &workspace,
+        ["create", "refused behind a lost row", "--json"],
+        "lost_row_list_refused",
+    );
     assert!(!list.status.success());
     let error = format!("{}{}", list.stdout, list.stderr);
     assert!(error.contains("br doctor --repair-indexes"), "{error}");
@@ -1131,7 +1192,12 @@ fn header_only_wal_poison_with_index_damage_falls_back_to_the_full_rehearsal() {
     let poisoned = poison_index(&workspace);
     let before = protected_payload(&workspace);
 
-    let list = run_br(&workspace, ["list", "--json"], "damaged_header_only_list");
+    // A writing command: only writes run startup recovery (GH #585/#586).
+    let list = run_br(
+        &workspace,
+        ["create", "refused behind damaged indexes", "--json"],
+        "damaged_header_only_list",
+    );
     assert!(!list.status.success());
     let error = format!("{}{}", list.stdout, list.stderr);
     assert!(error.contains("corrupt indexes"), "{error}");

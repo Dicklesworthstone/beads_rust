@@ -3156,7 +3156,15 @@ impl SqliteStorage {
             return Ok(None);
         }
         let opener_lease = Some(crate::sync::DatabaseOpenerLease::register(path)?);
-        if allow_snapshot && missing_read_only_wal_index(path)? {
+        // A missing, #507-poisoned or settled-stale index (GH #521) goes to a
+        // private snapshot before the engine sees the live family. The
+        // pinned engine reads through such an index and may rebuild the live
+        // `-shm` while doing so, and a read must never change the live family
+        // (#507). Reads are observational since GH #585/#586, so the index is
+        // repaired only by a writing command or `migrate-schema recover`.
+        if allow_snapshot
+            && (missing_read_only_wal_index(path)? || stale_read_only_wal_index(path)?)
+        {
             return Self::open_private_wal_snapshot(path, opener_lease);
         }
         // The mode preflight above only sees group/other bits. A sidecar the
@@ -3165,10 +3173,11 @@ impl SqliteStorage {
         // open every read command and the pending-saga gate perform, so it
         // must carry the same explanation the writable open does.
         //
-        // The engine gets the first attempt, including its own transient
-        // retries, so a family it admits reads exactly as before. Only when
-        // it refuses with `BusyRecovery` and the index is settled-stale
-        // (GH #521) does the read move to a private snapshot.
+        // The engine gets the first attempt for every other index, including
+        // its own transient retries, so a family it admits reads exactly as
+        // before. When it refuses with `BusyRecovery` and the index has
+        // become settled-stale since the check above, the read still moves to
+        // a private snapshot.
         let conn = match open_engine_connection_explained(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
             Ok(conn) => conn,
             Err(BeadsError::Database(FrankenError::BusyRecovery))
@@ -19905,9 +19914,9 @@ pub(crate) fn admit_private_database_namespace(
     Ok(())
 }
 
-/// Whether a read-only open that the engine just refused with `BusyRecovery`
-/// (after its own transient retries) is facing a settled WAL index the engine
-/// can never admit read-only: one left by br 0.6.0's engine, which never
+/// Whether a read-only open faces a settled WAL index that no read may use
+/// in place (checked before the engine opens the family, and again after a
+/// `BusyRecovery` refusal): one left by br 0.6.0's engine, which never
 /// maintained it, or one from another WAL generation (GH #521), or the
 /// initialized zero-page index of #507 (beside a WAL that holds frames, or
 /// without stock SQLite's header checksum). Only a writable open can rebuild
@@ -40673,6 +40682,82 @@ required_fields:
         }
         assert_eq!(fs::read(&db_path).unwrap(), main_before);
         assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
+    }
+
+    /// GH #507 under GH #585/#586: reads are observational, so a read behind
+    /// #507's initialized zero-page index, or behind an index that was never
+    /// initialized, reads the committed WAL-only rows through a private
+    /// snapshot and leaves every live byte, the `-shm` included, as it was.
+    #[test]
+    fn read_behind_poisoned_or_stale_index_keeps_the_live_index_bytes() {
+        if !crate::franken_sync::wal_index::ENGINE_READS_ON_DISK_WAL_INDEX {
+            return;
+        }
+        for shape in ["initialized_zero_page", "zeroed"] {
+            let temp = TempDir::new().unwrap();
+            let db_path = temp.path().join("damaged_index.db");
+            let wal_path = database_sidecar_path(&db_path, "-wal");
+            let shm_path = database_sidecar_path(&db_path, "-shm");
+            let mut storage = SqliteStorage::open(&db_path).unwrap();
+            storage
+                .conn
+                .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
+            storage.conn.execute("PRAGMA wal_autocheckpoint=0").unwrap();
+            let checkpointed_main = fs::read(&db_path).unwrap();
+            let sentinel = "committed only in WAL behind a damaged index";
+            let issue = make_issue(
+                "idx-wal-only",
+                sentinel,
+                Status::Open,
+                2,
+                None,
+                Utc.with_ymd_and_hms(2026, 12, 6, 18, 0, 0).unwrap(),
+                None,
+            );
+            storage.create_issue(&issue, "tester").unwrap();
+            let peer = crate::sync::DatabaseOpenerLease::register(&db_path).unwrap();
+            drop(storage);
+            drop(peer);
+            assert_eq!(
+                fs::read(&db_path).unwrap(),
+                checkpointed_main,
+                "{shape}: the row must live only in the WAL"
+            );
+            let mut index = fs::read(&shm_path).unwrap();
+            assert!(index.len() >= 96, "{shape}: {} index bytes", index.len());
+            if shape == "initialized_zero_page" {
+                let mut header = [0_u8; 48];
+                header[..4].copy_from_slice(&3_007_000_u32.to_ne_bytes());
+                header[12] = 1;
+                index[..48].copy_from_slice(&header);
+                index[48..96].copy_from_slice(&header);
+            } else {
+                index.fill(0);
+            }
+            fs::write(&shm_path, &index).unwrap();
+            assert!(stale_read_only_wal_index(&db_path).unwrap(), "{shape}");
+            let family = || [&db_path, &wal_path, &shm_path].map(|path| fs::read(path).unwrap());
+            let before = family();
+
+            let readonly = SqliteStorage::open_current_read_only(&db_path)
+                .unwrap()
+                .expect("current schema");
+            assert!(
+                readonly.read_snapshot_dir.is_some(),
+                "{shape}: the read must not open the live family"
+            );
+            assert_eq!(
+                readonly.get_issue("idx-wal-only").unwrap().unwrap().title,
+                sentinel,
+                "{shape}"
+            );
+            drop(readonly);
+            assert!(
+                family() == before,
+                "{shape}: a read changed the live database, WAL or index bytes"
+            );
+        }
     }
 
     #[test]
