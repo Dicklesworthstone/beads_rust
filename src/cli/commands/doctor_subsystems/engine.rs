@@ -51,26 +51,45 @@ pub struct OpenerLease {
 
 /// Advisory next steps for GH #562, never authorization to mutate the family.
 /// Metadata cannot establish whether WAL frames are valid or checkpointed.
+///
+/// Where br recovers the index itself (GH #507), the advice is
+/// `br doctor migrate-schema recover` and the `recovery_*` fields are set.
+/// Only where it cannot are the stock sqlite3 `checkpoint_*` and
+/// `integrity_check_*` steps given instead.
 #[derive(Debug, Clone, Serialize)]
 pub struct WalRecoveryAdvice {
     pub code: &'static str,
     pub reason: &'static str,
     pub wal_bytes: u64,
+    /// Whether ordinary writing br commands rebuild this index on their own.
     pub automatic_recovery_supported: bool,
     pub requires_quiescence: bool,
     pub message: &'static str,
     /// Lossless argv, not a shell string. Absent for non-UTF-8 paths or when
     /// an absolute path cannot be obtained; never act on a lossy spelling.
+    pub recovery_argv: Option<Vec<String>>,
     pub checkpoint_argv: Option<Vec<String>>,
     pub integrity_check_argv: Option<Vec<String>>,
     /// These renderings are for a POSIX shell only. Use argv on other hosts.
     pub command_shell: Option<&'static str>,
+    pub recovery_command: Option<String>,
     pub checkpoint_command: Option<String>,
     pub integrity_check_command: Option<String>,
     /// sqlite3 can exit successfully even when the checkpoint reports busy.
-    pub checkpoint_success_row: &'static str,
-    pub integrity_check_success_row: &'static str,
+    pub checkpoint_success_row: Option<&'static str>,
+    pub integrity_check_success_row: Option<&'static str>,
 }
+
+const WAL_INDEX_RECOVERY_MESSAGE: &str = "WAL bytes beyond the header may contain \
+    committed, uncheckpointed changes; the missing or short SHM is only a derived index and \
+    is not permission to discard them. br rebuilds it itself: close other br processes and \
+    external SQLite users, then run the recovery command (for a missing SHM, any writing br \
+    command also does this automatically). Recovery rebuilds the index on a private copy of \
+    the complete database family, verifies that it exposes exactly the WAL's committed \
+    frames, and installs only that index: the database and WAL keep every byte, nothing is \
+    checkpointed, and the pre-recovery family is retained under .br_recovery. It refuses and \
+    changes nothing while another br process has the database open or when the WAL holds \
+    damage it cannot verify. Do not delete or replace the WAL or rebuild from JSONL.";
 
 const WAL_RECOVERY_MESSAGE: &str = "WAL bytes beyond the header may contain committed, \
     uncheckpointed changes; the missing or short SHM is not permission to discard them. \
@@ -94,9 +113,12 @@ fn posix_command(argv: &[String]) -> String {
         .join(" ")
 }
 
+/// `br_recovers_index`: whether this build can rebuild the index itself
+/// ([`crate::franken_sync::wal_index::STARTUP_WAL_INDEX_RECOVERY`]).
 fn wal_recovery_advice(
     db_path: &Path,
     engine_reads_on_disk_index: bool,
+    br_recovers_index: bool,
 ) -> Option<WalRecoveryAdvice> {
     if !engine_reads_on_disk_index || !std::fs::symlink_metadata(db_path).ok()?.is_file() {
         return None;
@@ -117,6 +139,51 @@ fn wal_recovery_advice(
     let database = std::path::absolute(db_path)
         .ok()
         .and_then(|path| path.to_str().map(str::to_owned));
+    let render = |argv: &Option<Vec<String>>| {
+        if cfg!(unix) {
+            argv.as_deref().map(posix_command)
+        } else {
+            None
+        }
+    };
+    if br_recovers_index {
+        let recovery_argv: Option<Vec<String>> = database.map(|database| {
+            Vec::from(
+                [
+                    "br",
+                    "--db",
+                    database.as_str(),
+                    "doctor",
+                    "migrate-schema",
+                    "recover",
+                ]
+                .map(str::to_string),
+            )
+        });
+        return Some(WalRecoveryAdvice {
+            code: "WAL_INDEX_RECOVERY_AVAILABLE",
+            reason,
+            wal_bytes: wal.len(),
+            // Writing commands rebuild a missing index at startup; a short
+            // one is rebuilt only by the explicit command.
+            automatic_recovery_supported: reason == "missing_shm",
+            requires_quiescence: true,
+            message: WAL_INDEX_RECOVERY_MESSAGE,
+            command_shell: if cfg!(unix) && recovery_argv.is_some() {
+                Some("posix")
+            } else {
+                None
+            },
+            recovery_command: render(&recovery_argv),
+            recovery_argv,
+            checkpoint_argv: None,
+            integrity_check_argv: None,
+            checkpoint_command: None,
+            integrity_check_command: None,
+            checkpoint_success_row: None,
+            integrity_check_success_row: None,
+        });
+    }
     let checkpoint_argv = database.as_ref().map(|database| {
         vec![
             "sqlite3".to_string(),
@@ -136,13 +203,6 @@ fn wal_recovery_advice(
             "PRAGMA integrity_check;".to_string(),
         ]
     });
-    let render = |argv: &Option<Vec<String>>| {
-        if cfg!(unix) {
-            argv.as_deref().map(posix_command)
-        } else {
-            None
-        }
-    };
     Some(WalRecoveryAdvice {
         code: "WAL_CHECKPOINT_REQUIRED",
         reason,
@@ -155,12 +215,14 @@ fn wal_recovery_advice(
         } else {
             None
         },
+        recovery_argv: None,
+        recovery_command: None,
         checkpoint_command: render(&checkpoint_argv),
         integrity_check_command: render(&integrity_check_argv),
         checkpoint_argv,
         integrity_check_argv,
-        checkpoint_success_row: "0|0|0",
-        integrity_check_success_row: "ok",
+        checkpoint_success_row: Some("0|0|0"),
+        integrity_check_success_row: Some("ok"),
     })
 }
 
@@ -307,6 +369,7 @@ pub fn engine_block(beads_dir: &Path, db_path: &Path) -> EngineBlock {
         wal_recovery: wal_recovery_advice(
             db_path,
             crate::franken_sync::wal_index::ENGINE_READS_ON_DISK_WAL_INDEX,
+            crate::franken_sync::wal_index::STARTUP_WAL_INDEX_RECOVERY,
         ),
     }
 }
@@ -351,6 +414,9 @@ impl EngineBlock {
         if let Some(advice) = &self.wal_recovery {
             use std::fmt::Write as _;
             let _ = write!(summary, "\n{}: {}", advice.code, advice.message);
+            if let Some(command) = &advice.recovery_command {
+                let _ = write!(summary, "\nRecover (POSIX shell): {command}");
+            }
             if let Some(command) = &advice.checkpoint_command {
                 let _ = write!(summary, "\nCheckpoint (POSIX shell): {command}");
             }
@@ -435,34 +501,52 @@ mod tests {
 
     #[test]
     fn wal_advice_is_conservative_and_does_not_open_an_engine() {
-        let temp = tempfile::tempdir().unwrap();
-        let db = temp.path().join("selected.db");
-        std::fs::write(&db, b"not opened as a database").unwrap();
-        let wal = sidecar_path(&db, "-wal");
-        assert!(wal_recovery_advice(&db, true).is_none());
-        for length in [0, 1, 31, 32] {
-            std::fs::write(&wal, vec![0; length]).unwrap();
-            assert!(wal_recovery_advice(&db, true).is_none());
+        for recovers in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let db = temp.path().join("selected.db");
+            std::fs::write(&db, b"not opened as a database").unwrap();
+            let wal = sidecar_path(&db, "-wal");
+            assert!(wal_recovery_advice(&db, true, recovers).is_none());
+            for length in [0, 1, 31, 32] {
+                std::fs::write(&wal, vec![0; length]).unwrap();
+                assert!(wal_recovery_advice(&db, true, recovers).is_none());
+            }
+            // Even one byte beyond the header must not be described as empty
+            // or disposable. This is an observation, NOT a claim of a valid
+            // commit.
+            std::fs::write(&wal, [0; 33]).unwrap();
+            let advice = wal_recovery_advice(&db, true, recovers).unwrap();
+            assert_eq!(advice.reason, "missing_shm");
+            assert_eq!(advice.wal_bytes, 33);
+            assert!(advice.requires_quiescence);
+            if recovers {
+                // GH #507: br rebuilds a missing index itself, automatically
+                // on the next write or through the explicit command.
+                assert_eq!(advice.code, "WAL_INDEX_RECOVERY_AVAILABLE");
+                assert!(advice.automatic_recovery_supported);
+                assert!(advice.recovery_argv.is_some());
+                assert!(advice.checkpoint_argv.is_none());
+                assert!(advice.checkpoint_success_row.is_none());
+            } else {
+                assert_eq!(advice.code, "WAL_CHECKPOINT_REQUIRED");
+                assert!(!advice.automatic_recovery_supported);
+                assert!(advice.recovery_argv.is_none());
+                assert_eq!(advice.checkpoint_success_row, Some("0|0|0"));
+            }
+            assert!(wal_recovery_advice(&db, false, recovers).is_none());
+            assert!(!sidecar_path(&db, "-shm").exists());
+            assert_eq!(std::fs::read(&wal).unwrap(), [0; 33]);
+            assert_eq!(std::fs::read(&db).unwrap(), b"not opened as a database");
+            for length in [0, 1, 95] {
+                std::fs::write(sidecar_path(&db, "-shm"), vec![0; length]).unwrap();
+                let advice = wal_recovery_advice(&db, true, recovers).unwrap();
+                assert_eq!(advice.reason, "short_shm");
+                // Startup recovers only a missing index, never a short one.
+                assert!(!advice.automatic_recovery_supported);
+            }
+            std::fs::write(sidecar_path(&db, "-shm"), [0; 96]).unwrap();
+            assert!(wal_recovery_advice(&db, true, recovers).is_none());
         }
-        // Even one byte beyond the header must not be described as empty or
-        // disposable. This is an observation, NOT a claim of a valid commit.
-        std::fs::write(&wal, [0; 33]).unwrap();
-        let advice = wal_recovery_advice(&db, true).unwrap();
-        assert_eq!(advice.reason, "missing_shm");
-        assert_eq!(advice.wal_bytes, 33);
-        assert!(!advice.automatic_recovery_supported);
-        assert!(advice.requires_quiescence);
-        assert_eq!(advice.checkpoint_success_row, "0|0|0");
-        assert!(wal_recovery_advice(&db, false).is_none());
-        assert!(!sidecar_path(&db, "-shm").exists());
-        assert_eq!(std::fs::read(&wal).unwrap(), [0; 33]);
-        assert_eq!(std::fs::read(&db).unwrap(), b"not opened as a database");
-        for length in [0, 1, 95] {
-            std::fs::write(sidecar_path(&db, "-shm"), vec![0; length]).unwrap();
-            assert_eq!(wal_recovery_advice(&db, true).unwrap().reason, "short_shm");
-        }
-        std::fs::write(sidecar_path(&db, "-shm"), [0; 96]).unwrap();
-        assert!(wal_recovery_advice(&db, true).is_none());
     }
 
     #[test]
@@ -471,7 +555,7 @@ mod tests {
         let db = temp.path().join("-selected ' $HOME ; database.db");
         std::fs::write(&db, b"db").unwrap();
         std::fs::write(sidecar_path(&db, "-wal"), [0; 33]).unwrap();
-        let advice = wal_recovery_advice(&db, true).unwrap();
+        let advice = wal_recovery_advice(&db, true, false).unwrap();
         let argv = advice.checkpoint_argv.as_ref().unwrap();
         assert_eq!(Path::new(&argv[3]), std::path::absolute(&db).unwrap());
         assert_eq!(argv[4], "PRAGMA wal_checkpoint(TRUNCATE);");
@@ -485,6 +569,36 @@ mod tests {
         assert_eq!(json["checkpoint_argv"][3], argv[3]);
         assert!(advice.message.contains("Do not delete or replace the WAL"));
         assert!(advice.message.contains("exit status alone"));
+
+        // Where br recovers the index itself (GH #507), the advice is the
+        // recovery command for the selected database, not stock sqlite3.
+        let advice = wal_recovery_advice(&db, true, true).unwrap();
+        let argv = advice.recovery_argv.as_ref().unwrap();
+        assert_eq!(argv[..2], ["br", "--db"]);
+        assert_eq!(Path::new(&argv[2]), std::path::absolute(&db).unwrap());
+        assert_eq!(argv[3..], ["doctor", "migrate-schema", "recover"]);
+        assert_eq!(shell_words::split(&posix_command(argv)).unwrap(), *argv);
+        assert_eq!(
+            advice.recovery_command.as_deref(),
+            Some(posix_command(argv).as_str())
+        );
+        let json = serde_json::to_value(&advice).unwrap();
+        assert_eq!(json["code"], "WAL_INDEX_RECOVERY_AVAILABLE");
+        assert_eq!(json["recovery_argv"][2], argv[2]);
+        assert!(json["checkpoint_argv"].is_null());
+        assert!(json["checkpoint_command"].is_null());
+        assert!(advice.message.contains("keep every byte"));
+        assert!(advice.message.contains("Do not delete or replace the WAL"));
+        assert!(!advice.message.contains("sqlite3"));
+        let mut block = engine_block(temp.path(), &db);
+        block.wal_recovery = Some(advice);
+        let summary = block.summary_line();
+        assert!(
+            summary.contains("WAL_INDEX_RECOVERY_AVAILABLE"),
+            "{summary}"
+        );
+        assert!(summary.contains("Recover (POSIX shell): "), "{summary}");
+        assert!(!summary.contains("Checkpoint (POSIX shell)"), "{summary}");
     }
 
     #[cfg(unix)]
@@ -497,7 +611,9 @@ mod tests {
         std::fs::write(&db, b"db").unwrap();
         std::fs::write(&target, [0; 33]).unwrap();
         symlink(&target, sidecar_path(&db, "-wal")).unwrap();
-        assert!(wal_recovery_advice(&db, true).is_none());
+        for recovers in [false, true] {
+            assert!(wal_recovery_advice(&db, true, recovers).is_none());
+        }
         assert_eq!(std::fs::read(&target).unwrap(), [0; 33]);
     }
 
@@ -512,11 +628,15 @@ mod tests {
             .join(OsString::from_vec(b"selected-\xff.db".to_vec()));
         std::fs::write(&db, b"db").unwrap();
         std::fs::write(sidecar_path(&db, "-wal"), [0; 33]).unwrap();
-        let advice = wal_recovery_advice(&db, true).unwrap();
-        assert!(advice.checkpoint_argv.is_none());
-        assert!(advice.integrity_check_argv.is_none());
-        assert!(advice.checkpoint_command.is_none());
-        assert!(advice.command_shell.is_none());
-        assert_eq!(advice.reason, "missing_shm");
+        for recovers in [false, true] {
+            let advice = wal_recovery_advice(&db, true, recovers).unwrap();
+            assert!(advice.checkpoint_argv.is_none());
+            assert!(advice.integrity_check_argv.is_none());
+            assert!(advice.checkpoint_command.is_none());
+            assert!(advice.recovery_argv.is_none());
+            assert!(advice.recovery_command.is_none());
+            assert!(advice.command_shell.is_none());
+            assert_eq!(advice.reason, "missing_shm");
+        }
     }
 }

@@ -320,18 +320,30 @@ br --db '/absolute/path/to/selected.db' doctor --json
 
 The engine block includes `wal_recovery` when a regular WAL is longer than its
 32-byte header and the on-disk SHM is absent or shorter than its two headers.
-It reports `code: WAL_CHECKPOINT_REQUIRED`, `reason: missing_shm` or `short_shm`,
-the sampled WAL byte count, and these explicit conditions:
+It reports `reason: missing_shm` or `short_shm`, the sampled WAL byte count,
+`requires_quiescence: true`, and one of two kinds of advice.
 
-- `automatic_recovery_supported: false`
-- `requires_quiescence: true`
-- `checkpoint_success_row: 0|0|0`
-- `integrity_check_success_row: ok`
+Where br recovers the index itself (Linux, Android, macOS and iOS; #507), it
+reports `code: WAL_INDEX_RECOVERY_AVAILABLE` and `recovery_argv`, which is
+`br --db <selected database> doctor migrate-schema recover`. That command
+rebuilds the index on a private copy of the complete family, verifies that it
+exposes exactly the WAL's committed frames, and installs only that index; the
+database and WAL keep every byte and nothing is checkpointed.
+`automatic_recovery_supported` is `true` for `missing_shm`, because any writing
+br command also rebuilds a missing index at startup, and `false` for
+`short_shm`, which only the explicit command rebuilds. The `checkpoint_*` and
+`integrity_check_*` fields are `null`.
 
-`checkpoint_argv` and `integrity_check_argv` target the selected database, not
-ambient `BEADS_DIR` or an assumed `beads.db`. Human output also includes quoted
-POSIX-shell commands. The shell dialect is labelled; argv is the portable
-representation. Non-UTF-8 paths do not produce lossy executable commands.
+On other hosts where the engine reads an on-disk index, br cannot recover it,
+and the advice is the stock-SQLite workaround below: `code:
+WAL_CHECKPOINT_REQUIRED`, `automatic_recovery_supported: false`,
+`checkpoint_success_row: 0|0|0` and `integrity_check_success_row: ok`, with
+`recovery_argv` `null`.
+
+Every argv targets the selected database, not ambient `BEADS_DIR` or an assumed
+`beads.db`. Human output also includes quoted POSIX-shell commands. The shell
+dialect is labelled; argv is the portable representation. Non-UTF-8 paths do
+not produce lossy executable commands.
 
 This is metadata-only advice, not a WAL validator, lock acquisition, or repair
 operation. It does not assert that the frames are complete, committed, or
@@ -344,6 +356,9 @@ where the engine does not use an on-disk WAL index.
 
 The workaround in [GH #562](https://github.com/Dicklesworthstone/beads_rust/issues/562)
 was verified with stock SQLite 3.46.1. br does not invoke it automatically.
+Where doctor advises `WAL_INDEX_RECOVERY_AVAILABLE`, run `br doctor
+migrate-schema recover` instead: it needs no checkpoint and keeps the WAL. This
+workaround is for hosts where br cannot rebuild the index itself.
 
 1. Stop **all** br processes and external SQLite users, including reader TUIs,
    and keep them stopped through preservation, checkpoint, and verification.
