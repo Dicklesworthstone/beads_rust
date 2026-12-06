@@ -1408,9 +1408,8 @@ pub fn recover_wal_index_for_startup(
     if !wal_index_needs_recovery(db_path)? {
         return Ok(());
     }
-    // A frame-bearing WAL is not a repairable index-only incident. Refuse
-    // before scanning or allocating recovery runs on ordinary commands.
-    require_frame_free_engine_recovery(db_path)?;
+    // A frame-bearing WAL takes the complete-backup path: its committed frames
+    // are recovered on a private copy and only a verified index is published.
     // Every automatic attempt retains its pre-state in a new `.br_recovery`
     // run (the complete family, unless only the index had to be rebuilt).
     // Content/verification failures over identical bytes must not accumulate
@@ -1540,8 +1539,6 @@ fn recover_engine_admission_with_lease(
     strict_wal: bool,
     policy: PreexistingIndexCorruption,
 ) -> Result<EngineRecoveryReceipt> {
-    // Reject a frame-bearing WAL before creating any recovery artifacts.
-    // This also covers automatic recovery invoked by ordinary commands.
     if crate::sync::database_write_authority_sha256(&migration.db_path)?
         != migration.write_authority.authority_path_sha256()
     {
@@ -1551,7 +1548,6 @@ fn recover_engine_admission_with_lease(
         });
     }
     migration.write_authority.verify_database_authority()?;
-    require_frame_free_engine_recovery(&migration.db_path)?;
     // Only recovery's artifact scope changes. Keep the exact, already-bound
     // database authority; migration apply/undo/heal still use their own context.
     let recovery = MigrationContext {
@@ -1723,21 +1719,37 @@ fn require_private_recovery_payload_compatible(
     Ok(Some(witness))
 }
 
-/// WAL recovery refusal is a conflict, never authority to rebuild from JSONL.
-fn require_frame_free_engine_recovery(path: &Path) -> Result<()> {
-    crate::franken_sync::wal_index::require_frame_free_recovery(path).map_err(|error| {
-        BeadsError::SyncConflict {
-            message: error.to_string(),
-        }
-    })
+/// A private recovery whose index does not expose exactly the WAL's committed
+/// frames is a conflict, never authority to rebuild from JSONL. The verified
+/// bytes must be the witnessed `index`, which is what install copies.
+fn verify_private_index_covers_committed_wal(
+    probe_db: &Path,
+    index: &RawComponentWitness,
+) -> Result<()> {
+    let conflict = |reason: String| BeadsError::SyncConflict {
+        message: format!(
+            "private recovery did not produce a WAL index for exactly the committed WAL \
+             frames; nothing was published: {reason}"
+        ),
+    };
+    let verified = crate::franken_sync::wal_index::verify_recovered_index(probe_db)
+        .map_err(|error| conflict(error.to_string()))?;
+    if index.sha256.as_deref() != Some(verified.as_str()) {
+        return Err(conflict(
+            "the verified WAL index is not the witnessed one".to_string(),
+        ));
+    }
+    Ok(())
 }
 
+/// Recover the engine admission of `path`. With `authority` (a live family),
+/// recovery runs on a private copy and only a verified index is published;
+/// without it, `path` must itself be a disposable private copy.
 fn recover_existing_family(
     path: &Path,
     authority: Option<&DatabaseFamilyWriteLock>,
     mut live_stage: Option<&mut String>,
 ) -> Result<()> {
-    require_frame_free_engine_recovery(path)?;
     if let Some(authority) = authority {
         return recover_live_index_from_private_copy(path, authority, live_stage);
     }
@@ -1841,7 +1853,6 @@ fn publish_recovered_index(
     let bound_wal = require_private_recovery_payload_compatible(probe_db, expected, &probe_after)?;
     if !crate::franken_sync::wal_index::ENGINE_READS_ON_DISK_WAL_INDEX {
         authority.verify_database_authority()?;
-        require_frame_free_engine_recovery(db_path)?;
         if &recovery_family_witness(db_path)? != expected {
             return Err(BeadsError::internal(
                 "database family changed before recovery verification",
@@ -1854,6 +1865,15 @@ fn publish_recovered_index(
         return Err(BeadsError::internal(
             "private recovery produced no WAL index to install",
         ));
+    }
+    // The live WAL is byte-identical to the private one (checked above and
+    // again under exclusion), so an index that exposes exactly the private
+    // WAL's committed frames exposes exactly the live WAL's.
+    if component_for_suffix(expected, "-wal")?
+        .length
+        .is_some_and(|length| length > WAL_HEADER_BYTES)
+    {
+        verify_private_index_covers_committed_wal(probe_db, &index)?;
     }
     if let Some(mode) = component_for_suffix(expected, "-shm")?.unix_mode {
         index.unix_mode = Some(mode);
@@ -1908,7 +1928,6 @@ fn install_recovery_index(
     authority: &DatabaseFamilyWriteLock,
     mut live_stage: Option<&mut String>,
 ) -> Result<()> {
-    require_frame_free_engine_recovery(db_path)?;
     authority.verify_database_authority()?;
     let metadata = secure_file_metadata(db_path)?
         .ok_or_else(|| BeadsError::internal("recovery database disappeared"))?;
@@ -1928,7 +1947,8 @@ fn install_recovery_index(
             *stage = "live-index-install".to_string();
         }
         authority.verify_database_authority()?;
-        require_frame_free_engine_recovery(db_path)?;
+        // The WAL (frames included) must still be the bytes the private
+        // recovery rebuilt this index from; any change refuses here.
         if !family_matches_outside_namespace_coordination(
             expected,
             &recovery_family_witness(db_path)?,
@@ -9860,15 +9880,52 @@ mod tests {
         assert!(!selected.exists());
     }
 
+    /// #507: framed WALs are no longer refused up front; the private index is
+    /// verified against the committed frames instead. An index that does not
+    /// expose them is a conflict (never authority to rebuild from JSONL), and
+    /// the check reads the family without changing a byte of it.
     #[test]
-    fn recovery_556_frame_refusal_is_a_conflict_not_corruption() {
+    fn recovery_507_unverified_private_index_is_a_conflict_not_corruption() {
         let root = tempfile::tempdir().unwrap();
         let db = root.path().join("framed.db");
-        fs::write(family_component_path(&db, "-wal"), [0_u8; 33]).unwrap();
-        let error = require_frame_free_engine_recovery(&db).unwrap_err();
-        assert!(matches!(error, BeadsError::SyncConflict { .. }));
-        assert!(!db.exists());
-        assert!(!family_component_path(&db, "-shm").exists());
+        recovery_561_main(&db, 4096);
+        let header = recovery_561_wal_header(4096, false, 0);
+        let mut frame = vec![0_u8; 24 + 4096];
+        frame[..4].copy_from_slice(&1_u32.to_be_bytes());
+        frame[4..8].copy_from_slice(&1_u32.to_be_bytes());
+        frame[8..16].copy_from_slice(&header[16..24]);
+        let state = sqlite_wal_checksum(
+            &frame[..8],
+            [
+                u32::from_be_bytes(header[24..28].try_into().unwrap()),
+                u32::from_be_bytes(header[28..32].try_into().unwrap()),
+            ],
+            false,
+        );
+        let state = sqlite_wal_checksum(&frame[24..], state, false);
+        frame[16..20].copy_from_slice(&state[0].to_be_bytes());
+        frame[20..24].copy_from_slice(&state[1].to_be_bytes());
+        fs::write(
+            family_component_path(&db, "-wal"),
+            [header.as_slice(), &frame].concat(),
+        )
+        .unwrap();
+        // #507's poison: initialized, zero page size, no frames, no salts.
+        let mut shm = vec![0_u8; 32_768];
+        for copy in [0, 48] {
+            shm[copy..copy + 4].copy_from_slice(&3_007_000_u32.to_ne_bytes());
+            shm[copy + 12] = 1;
+        }
+        fs::write(family_component_path(&db, "-shm"), &shm).unwrap();
+        let before = recovery_family_witness(&db).unwrap();
+        let index = component_for_suffix(&before, "-shm").unwrap();
+        let error = verify_private_index_covers_committed_wal(&db, index).unwrap_err();
+        assert!(matches!(error, BeadsError::SyncConflict { .. }), "{error}");
+        assert!(
+            error.to_string().contains("nothing was published"),
+            "{error}"
+        );
+        assert_eq!(recovery_family_witness(&db).unwrap(), before);
     }
 
     fn recovery_561_main(path: &Path, page_size: u32) {
@@ -13114,27 +13171,83 @@ mod tests {
     }
 
     #[test]
-    fn engine_recovery_refuses_framed_wal_and_preserves_family() {
-        // GH #556: committed, uncheckpointed WAL frames are not an index-only
-        // incident. Recovery refuses before copying, opening or rewriting
-        // anything; the owning engine has to checkpoint first.
-        let (_temp, migration, _expected) = engine_recovery_fixture(false);
+    fn engine_recovery_restores_framed_wal_index_without_changing_payload() {
+        // GH #507 over GH #556: committed, uncheckpointed WAL frames are
+        // recovered on a private copy, and only an index verified to expose
+        // exactly those frames is published. The live main file and WAL keep
+        // every byte (#556 forbids rewriting them); no checkpoint runs.
+        if !crate::franken_sync::wal_index::ENGINE_READS_ON_DISK_WAL_INDEX {
+            return;
+        }
+        let (_temp, migration, expected) = framed_wal_beside_poisoned_index();
         let before = recovery_family_witness(&migration.db_path).unwrap();
-        let error = execute_recover(&DoctorMigrateSchemaRecoverArgs { json: true }, &migration)
-            .unwrap_err();
+        execute_recover(&DoctorMigrateSchemaRecoverArgs { json: true }, &migration).unwrap();
+        require_recovery_payload_unchanged(
+            &before,
+            &recovery_family_witness(&migration.db_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(logical_witness(&migration.db_path).unwrap(), expected);
+        let conn = open_read_only(&migration.db_path).unwrap();
+        let titles = conn.query("SELECT DISTINCT title FROM issues").unwrap();
+        assert_eq!(titles.len(), 1);
+        assert_eq!(
+            titles[0].get(0).and_then(SqliteValue::as_text),
+            Some("committed WAL recovery row")
+        );
+        close_connection(conn).unwrap();
+        crate::franken_sync::wal_index::verify_recovered_index(&migration.db_path).unwrap();
+        let run = fs::read_dir(migration_runs_root(&migration.beads_dir))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        verify_backup_family(&migration.db_path, &run.join("recovery-before"), &before).unwrap();
+        assert!(run.join("recovery-complete.json").is_file());
+    }
+
+    /// The private index is verified at publication: one that hides the last
+    /// commit is never installed over the live family, even though the
+    /// private main file and WAL match the live ones byte for byte.
+    #[test]
+    fn engine_recovery_never_publishes_an_index_that_hides_committed_frames() {
+        if !crate::franken_sync::wal_index::ENGINE_READS_ON_DISK_WAL_INDEX {
+            return;
+        }
+        let (_temp, migration, _expected) = framed_wal_beside_poisoned_index();
+        let raw_before = recovery_family_witness(&migration.db_path).unwrap();
+        let probe_dir = migration.beads_dir.join("hidden-commit-probe");
+        ensure_new_directory(&probe_dir).unwrap();
+        copy_family_to_backup(&migration.db_path, &probe_dir, &raw_before).unwrap();
+        let probe_db = backup_component_path(&probe_dir, &migration.db_path, "").unwrap();
+        recover_existing_family(&probe_db, None, None).unwrap();
+        let probe_shm = family_component_path(&probe_db, "-shm");
+        let mut index = fs::read(&probe_shm).unwrap();
+        let frames = u32::from_ne_bytes(index[16..20].try_into().unwrap());
+        assert!(frames > 0, "the fixture keeps committed WAL frames");
+        index[16..20].copy_from_slice(&(frames - 1).to_ne_bytes());
+        let sum = sqlite_wal_checksum(&index[..40], [0, 0], cfg!(target_endian = "big"));
+        index[40..44].copy_from_slice(&sum[0].to_ne_bytes());
+        index[44..48].copy_from_slice(&sum[1].to_ne_bytes());
+        index.copy_within(..48, 48);
+        fs::write(&probe_shm, &index).unwrap();
+        let error = publish_recovered_index(
+            &migration.db_path,
+            &probe_db,
+            &raw_before,
+            &migration.write_authority,
+            None,
+        )
+        .unwrap_err();
         assert!(
-            error.to_string().contains(
-                "engine recovery refused before opening: WAL contains frames that may hold \
-                 committed, uncheckpointed changes"
-            ),
-            "unexpected refusal: {error}"
+            error.to_string().contains("nothing was published"),
+            "{error}"
         );
         assert_eq!(
             recovery_family_witness(&migration.db_path).unwrap(),
-            before,
-            "the refusal must leave every family byte and mode unchanged"
+            raw_before
         );
-        assert!(!migration_runs_root(&migration.beads_dir).exists());
     }
 
     #[test]
@@ -13206,6 +13319,34 @@ mod tests {
         let shm = family_component_path(&migration.db_path, "-shm");
         fs::write(&shm, vec![0_u8; 32_768]).unwrap();
         assert!(open_read_only(&migration.db_path).is_err());
+        (temp, migration, expected)
+    }
+
+    /// A reviewed family whose committed, uncheckpointed WAL frames sit beside
+    /// #507's poisoned index: both header copies initialized, with a zero page
+    /// size, no frames and no salts. br classifies it as needing recovery.
+    /// Whether the engine would also refuse to read it is engine behaviour,
+    /// so it is not asserted here.
+    fn framed_wal_beside_poisoned_index() -> (TempDir, MigrationContext, LogicalDatabaseWitness) {
+        let (temp, migration) = reviewed_source_migration_context("beads.db", 17);
+        let conn = Connection::open(migration.db_path.to_string_lossy().into_owned()).unwrap();
+        conn.execute("PRAGMA journal_mode=WAL").unwrap();
+        conn.execute("UPDATE issues SET title='committed WAL recovery row'")
+            .unwrap();
+        close_connection(conn).unwrap();
+        let wal = family_component_path(&migration.db_path, "-wal");
+        assert!(
+            fs::metadata(&wal).unwrap().len() > 32,
+            "fixture must retain committed WAL frames"
+        );
+        let expected = logical_witness(&migration.db_path).unwrap();
+        let mut shm = vec![0_u8; 32_768];
+        for copy in [0, 48] {
+            shm[copy..copy + 4].copy_from_slice(&3_007_000_u32.to_ne_bytes());
+            shm[copy + 12] = 1;
+        }
+        fs::write(family_component_path(&migration.db_path, "-shm"), &shm).unwrap();
+        assert!(engine_wal_index_needs_recovery(&migration.db_path).unwrap());
         (temp, migration, expected)
     }
 

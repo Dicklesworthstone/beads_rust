@@ -3117,12 +3117,15 @@ fn e2e_586_legacy_search_allows_concurrent_lossless_migration() {
     );
 }
 
-/// A stable private read view does not authorize unsafe live recovery. Keep
-/// committed WAL frames and the retained original index intact while the
-/// competing writer reports the existing bounded recovery refusal.
+/// A stalled search reads its private snapshot and holds neither workspace
+/// authority nor the live opener lease. The competing writer is therefore
+/// the verified sole opener: it restores the missing index beside committed
+/// frames through a private copy (#507), keeps the WAL-only row, and applies
+/// its update, while the search still returns its snapshot. Neither waits on
+/// the other (#586).
 #[test]
 #[cfg(target_os = "linux")]
-fn e2e_586_search_preserves_framed_wal_recovery_refusal() {
+fn e2e_586_search_and_writer_recovering_framed_wal_do_not_block() {
     const WAL_TITLE: &[u8] = b"WAL-only snapshot result";
     let workspace = snapshot_search_workspace();
     let root = &workspace.root;
@@ -3155,28 +3158,55 @@ fn e2e_586_search_preserves_framed_wal_recovery_refusal() {
     let mut search = stalled_snapshot_search(root, true, false);
     assert_read_has_no_workspace_authority(root, &mut search.0[0]);
     let writer = competing_snapshot_writer(root, "test-read");
-    assert!(!writer.status.success(), "unsafe WAL recovery must refuse");
-    let diagnostic = format!(
-        "{}{}",
+    assert!(
+        writer.status.success(),
+        "the writer must recover the index and write while the search reads its snapshot: {}{}",
         String::from_utf8_lossy(&writer.stdout),
         String::from_utf8_lossy(&writer.stderr)
     );
-    assert!(
-        diagnostic.contains("WAL contains frames that may hold committed, uncheckpointed changes"),
-        "writer must report recovery refusal, not a search-held workspace lock: {diagnostic}"
-    );
     assert!(search.0[0].try_wait().unwrap().is_none());
     let authority = beads_rust::sync::blocking_write_lock_with_timeout(&beads, Some(0))
-        .expect("refused recovery releases authority while the search remains alive");
+        .expect("the finished writer releases authority while the search remains alive");
     drop(authority);
     let (issues, _) = finish_snapshot_search(search);
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0]["title"], "WAL-only snapshot result");
-    assert_eq!(fs::read(db).unwrap(), main_before);
-    assert_eq!(fs::read(beads.join("beads.db-wal")).unwrap(), wal_before);
+    // One completed recovery run retained the pre-recovery WAL frames.
+    let runs: Vec<PathBuf> = fs::read_dir(beads.join(".br_recovery/schema-migrations"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert!(runs[0].join("recovery-complete.json").is_file());
+    assert_eq!(
+        fs::read(runs[0].join("recovery-before/beads.db-wal")).unwrap(),
+        wal_before
+    );
+    assert!(beads.join("beads.db-shm").is_file());
+    // The WAL-only title survived recovery, and the write landed beside it.
+    let show = run_br_in_dir(
+        root,
+        [
+            "--no-auto-import",
+            "--no-auto-flush",
+            "show",
+            "test-read",
+            "--json",
+        ],
+    );
+    assert!(show.success, "{} {}", show.stdout, show.stderr);
+    assert!(
+        show.stdout.contains("WAL-only snapshot result"),
+        "{}",
+        show.stdout
+    );
+    assert!(
+        show.stdout.contains("after concurrent writer"),
+        "{}",
+        show.stdout
+    );
     assert_eq!(fs::read(beads.join("issues.jsonl")).unwrap(), jsonl_before);
     assert_eq!(fs::read(retained_index).unwrap(), index_before);
-    assert!(!beads.join("beads.db-shm").exists());
 }
 
 /// Helper to parse created issue ID from stdout.

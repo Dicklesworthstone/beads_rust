@@ -40643,33 +40643,34 @@ required_fields:
                 &db_path,
                 &authority,
             );
+        recovered.unwrap();
+        drop(authority);
         if crate::franken_sync::wal_index::STARTUP_WAL_INDEX_RECOVERY {
-            // GH #556: the receipt's frames are committed but uncheckpointed,
-            // so this is not an index-only incident. Startup refuses before
-            // copying or opening anything and leaves the receipt in the WAL.
-            let error = recovered.expect_err("framed WAL must refuse index-only recovery");
-            assert!(
-                error.to_string().contains(
-                    "engine recovery refused before opening: WAL contains frames that may \
-                     hold committed, uncheckpointed changes"
-                ),
-                "unexpected refusal: {error}"
+            // GH #507 over GH #556: the receipt's frames are committed but
+            // uncheckpointed. Startup recovers them on a private copy and
+            // publishes only an index verified to expose exactly those frames;
+            // no checkpoint runs and the main file and WAL keep every byte.
+            crate::franken_sync::wal_index::verify_recovered_index(&db_path).unwrap();
+            let recovered = SqliteStorage::open_current_read_only(&db_path)
+                .unwrap()
+                .expect("current schema");
+            assert_eq!(recovered.inspect_pending_sync_merge().unwrap(), expected);
+            assert_eq!(
+                recovered.get_issue(&kept[0].id).unwrap().unwrap().title,
+                sentinel
             );
-            assert!(!temp.path().join(".br_recovery").exists());
+            drop(recovered);
+            assert!(temp.path().join(".br_recovery").is_dir());
         } else {
             // An engine with a private in-memory index (Windows) needs no file
             // and must not be sent through recovery for its absence (GH #520).
-            recovered.unwrap();
+            assert!(!shm_path.exists());
+            assert_eq!(
+                family_bytes(),
+                family_before,
+                "the pending receipt's family must stay byte-identical"
+            );
         }
-        assert!(
-            !shm_path.exists(),
-            "no index may be rebuilt over WAL frames"
-        );
-        assert_eq!(
-            family_bytes(),
-            family_before,
-            "the pending receipt's family must stay byte-identical"
-        );
         assert_eq!(fs::read(&db_path).unwrap(), main_before);
         assert_eq!(fs::read(&wal_path).unwrap(), wal_before);
     }

@@ -1,11 +1,19 @@
 # Missing SHM with committed WAL frames (GH #562)
 
 A missing shared-memory index is not evidence that the write-ahead log is
-expendable. On Unix, a tracker can remain readable through br's private
-snapshot while writable admission and `doctor migrate-schema recover` refuse
-with `SYNC_CONFLICT`. The WAL may contain the only copy of committed changes.
-This is the intentional protection for [GH #556](https://github.com/Dicklesworthstone/beads_rust/issues/556),
-not permission to discard the WAL or rebuild the database from JSONL.
+expendable. The WAL may contain the only copy of committed changes, and
+[GH #556](https://github.com/Dicklesworthstone/beads_rust/issues/556) forbids
+discarding it or rebuilding the database from JSONL.
+
+Since [GH #507](https://github.com/Dicklesworthstone/beads_rust/issues/507)'s
+contract was restored, br recovers such an index itself: writable admission
+and `doctor migrate-schema recover` copy the family privately, rebuild the
+index there from the committed frames, verify that it exposes exactly those
+frames, and publish only that index. The main file and the WAL keep every
+byte. Recovery still refuses, with `SYNC_CONFLICT` and nothing changed, while
+another br process has the database open, and when the WAL holds damage that
+cannot be told apart from lost committed frames. The procedure below remains
+for those cases and for families br cannot open.
 
 ## Packaged recovery companion
 
@@ -387,8 +395,8 @@ handoff or checkpoint primitive, correct WAL/certificate handling, durable
 crash behavior, and retained pre/post evidence. Passing WAL checksums or a
 private-copy checkpoint is not sufficient authority to mutate a live family.
 The explicit missing-index restoration above avoids a live engine open and
-checkpoint entirely; it does not relax `require_frame_free_recovery` or any
-#556 payload guard.
+checkpoint entirely, as does br's own index recovery (#507); neither relaxes
+any #556 payload guard.
 
 See SQLite's [checkpoint API](https://sqlite.org/c3ref/wal_checkpoint_v2.html)
 and [WAL format and locking](https://sqlite.org/walformat.html) for the engine

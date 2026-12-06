@@ -54,25 +54,23 @@ fn fixture_dir() -> PathBuf {
 }
 
 const WAL_ONLY_TITLE: &str = "committed sentinel present only in WAL";
-const FRAMED_WAL_REFUSAL: &str = "engine recovery refused before opening: WAL contains frames \
-                                  that may hold committed, uncheckpointed changes";
 
-/// GH #556: a WAL that still carries committed frames is refused before
-/// anything is opened, copied or rewritten. No index is created, nothing is
-/// quarantined, and the main file and the WAL keep every byte.
-fn assert_framed_wal_refusal(
-    workspace: &BrWorkspace,
-    run: &BrRun,
-    main_before: &[u8],
-    wal_before: &[u8],
-) {
-    assert!(!run.status.success(), "{} {}", run.stdout, run.stderr);
-    let output = format!("{}{}", run.stdout, run.stderr);
-    assert!(
-        output.contains(FRAMED_WAL_REFUSAL),
-        "unexpected refusal: {output}"
+/// GH #507 over GH #556: a missing index beside committed frames is rebuilt
+/// on a private copy and only that verified index is published. One recovery
+/// run completed and retained the complete pre-state, WAL frames included.
+fn assert_one_completed_recovery_retaining(workspace: &BrWorkspace, wal_before: &[u8]) {
+    let runs: Vec<PathBuf> =
+        fs::read_dir(workspace.root.join(".beads/.br_recovery/schema-migrations"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert!(runs[0].join("recovery-complete.json").is_file());
+    assert_eq!(
+        fs::read(runs[0].join("recovery-before/beads.db-wal")).unwrap(),
+        wal_before
     );
-    assert_source_family_preserved(workspace, main_before, wal_before);
+    assert!(workspace.root.join(".beads/beads.db-shm").is_file());
 }
 
 fn assert_source_family_preserved(workspace: &BrWorkspace, main_before: &[u8], wal_before: &[u8]) {
@@ -148,9 +146,10 @@ fn current_workspace_without_wal_index(pending_merge: bool) -> BrWorkspace {
 }
 
 #[test]
-fn missing_wal_index_reads_private_snapshot_but_mutations_refuse_framed_wal() {
-    // The committed rows stay in the WAL; recovering them is the owning
-    // engine's checkpoint, not an index-only recovery (#562).
+fn missing_wal_index_reads_private_snapshot_and_mutations_restore_it() {
+    // Reads go through a private snapshot and change nothing. A write first
+    // restores the index through a private copy (#507), so the committed
+    // WAL-only rows survive and the write lands beside them (#562).
     let workspace = current_workspace_without_wal_index(false);
     let main_before = fs::read(workspace.root.join(".beads/beads.db")).unwrap();
     let wal_before = fs::read(workspace.root.join(".beads/beads.db-wal")).unwrap();
@@ -160,16 +159,40 @@ fn missing_wal_index_reads_private_snapshot_but_mutations_refuse_framed_wal() {
     assert_source_family_preserved(&workspace, &main_before, &wal_before);
     let create = run_br(
         &workspace,
-        ["create", "must never be created", "--json"],
+        ["create", "created after index recovery", "--json"],
         "framed_create",
     );
-    assert_framed_wal_refusal(&workspace, &create, &main_before, &wal_before);
+    assert!(
+        create.status.success(),
+        "{} {}",
+        create.stdout,
+        create.stderr
+    );
+    assert_one_completed_recovery_retaining(&workspace, &wal_before);
+    let list = run_br(
+        &workspace,
+        [
+            "list",
+            "--all",
+            "--json",
+            "--no-auto-import",
+            "--no-auto-flush",
+        ],
+        "recovered_list",
+    );
+    assert!(list.status.success(), "{} {}", list.stdout, list.stderr);
+    assert!(list.stdout.contains(WAL_ONLY_TITLE), "{}", list.stdout);
+    assert!(
+        list.stdout.contains("created after index recovery"),
+        "{}",
+        list.stdout
+    );
 }
 
 #[test]
-fn missing_wal_index_pending_merge_create_refuses_framed_wal() {
-    // The frame refusal precedes the pending-receipt gate, so the receipt in
-    // the WAL is never read and nothing is created.
+fn missing_wal_index_pending_merge_create_restores_index_then_refuses() {
+    // Recovery restores the index without touching a payload byte; the
+    // pending receipt it then reads from the WAL still refuses the write.
     let workspace = current_workspace_without_wal_index(true);
     let main_before = fs::read(workspace.root.join(".beads/beads.db")).unwrap();
     let wal_before = fs::read(workspace.root.join(".beads/beads.db-wal")).unwrap();
@@ -178,7 +201,23 @@ fn missing_wal_index_pending_merge_create_refuses_framed_wal() {
         ["create", "must never be created", "--json"],
         "pending_refusal",
     );
-    assert_framed_wal_refusal(&workspace, &create, &main_before, &wal_before);
+    assert!(
+        !create.status.success(),
+        "{} {}",
+        create.stdout,
+        create.stderr
+    );
+    let output = format!("{}{}", create.stdout, create.stderr);
+    assert!(output.contains("pending"), "{output}");
+    assert_one_completed_recovery_retaining(&workspace, &wal_before);
+    assert_eq!(
+        fs::read(workspace.root.join(".beads/beads.db")).unwrap(),
+        main_before
+    );
+    assert_eq!(
+        fs::read(workspace.root.join(".beads/beads.db-wal")).unwrap(),
+        wal_before
+    );
 }
 
 #[test]

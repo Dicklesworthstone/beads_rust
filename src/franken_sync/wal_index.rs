@@ -297,23 +297,6 @@ fn identity(file: &File) -> io::Result<FileIdentity> {
         .ok_or_else(|| invalid("WAL-index recovery cannot verify the file identity"))
 }
 
-/// Refuse recovery before any writable engine open when the WAL carries frames.
-/// The WAL index is the damaged component, so its counters cannot establish
-/// that those frames are expendable.
-pub fn require_frame_free_recovery(path: &Path) -> io::Result<()> {
-    let wal = match open_regular(&sidecar(path, "-wal"), false) {
-        Ok(wal) => wal,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if wal.metadata()?.len() > 32 {
-        return Err(invalid(
-            "engine recovery refused before opening: WAL contains frames that may hold committed, uncheckpointed changes; close other database readers/writers and have the owning SQLite engine complete a truncating checkpoint before retrying; do not delete or replace the WAL or rebuild this database from JSONL",
-        ));
-    }
-    Ok(())
-}
-
 /// Exclude both engine namespace admission and stock SQLite openers while a
 /// verified derived WAL index is installed. The callback must stay filesystem-only.
 pub fn with_recovery_exclusion<T>(
@@ -657,10 +640,33 @@ pub(super) fn warn_if_poisoned(path: &str) {
     }
 }
 
-/// Conservative validation: require a complete checksummed WAL ending at a
-/// commit (or a header-only WAL). A partial, corrupt, or old-generation tail
-/// is retained for engine-level recovery, never silently discarded here.
-fn validate_wal(main: &mut File, wal: &mut File) -> io::Result<()> {
+/// The frames a SQLite reader may use from a WAL, found by SQLite's own
+/// recovery rule: complete frames are read while their salts and the rolling
+/// checksum hold, and the last commit frame among them ends what readers see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommittedWalPrefix {
+    page_size: u32,
+    big_endian: bool,
+    /// The WAL header's salts, as raw bytes.
+    salts: [u8; 8],
+    /// Frames through the last commit frame (0 when no frame committed).
+    frames: u32,
+    /// Database size in pages recorded by that commit frame.
+    database_pages: u32,
+    /// The rolling checksum stored in that commit frame.
+    checksum: [u32; 2],
+    /// The page number of each frame in `1..=frames`.
+    pages: Vec<u32>,
+}
+
+/// Scan a WAL as SQLite's recovery does. An uncommitted, partial or
+/// older-generation tail ends the scan and is dropped exactly as SQLite drops
+/// it: none of it holds a commit a reader could have seen. Damage that the
+/// rule would also drop, but that cannot be told apart from lost committed
+/// data, refuses instead: a frame carrying this WAL's salts that fails its
+/// checksum, and a frame carrying them after the scan ended (SQLite writes a
+/// generation's frames contiguously from the start of the file).
+fn scan_committed_wal(main: &mut File, wal: &mut File) -> io::Result<CommittedWalPrefix> {
     let mut database_header = [0; 100];
     main.rewind()?;
     main.read_exact(&mut database_header)?;
@@ -681,31 +687,228 @@ fn validate_wal(main: &mut File, wal: &mut File) -> io::Result<()> {
         return Err(invalid("WAL and main database page sizes differ"));
     }
     let frame_size = u64::from(page_size) + 24;
-    let length = wal.metadata()?.len();
-    if length < 32 || (length - 32) % frame_size != 0 {
-        return Err(invalid("partial WAL frame; refusing index quarantine"));
-    }
+    let complete_frames = wal.metadata()?.len().saturating_sub(32) / frame_size;
     let mut frame = vec![0; usize::try_from(frame_size).map_err(|_| invalid("WAL frame size"))?];
     let mut state = [be32(&header[24..28]), be32(&header[28..32])];
-    let mut committed = true;
-    for _ in 0..(length - 32) / frame_size {
+    let mut prefix = CommittedWalPrefix {
+        page_size,
+        big_endian,
+        salts: header[16..24].try_into().expect("WAL salt bytes"),
+        frames: 0,
+        database_pages: 0,
+        checksum: state,
+        pages: Vec::new(),
+    };
+    let mut pending = Vec::new();
+    let mut scanned = 0;
+    while scanned < complete_frames {
         wal.read_exact(&mut frame)?;
-        if frame[8..16] != header[16..24] || matches!(be32(&frame[..4]), 0 | u32::MAX) {
-            return Err(invalid(
-                "invalid WAL frame binding; refusing index quarantine",
-            ));
+        scanned += 1;
+        if frame[8..16] != header[16..24] {
+            // A frame of an older generation: SQLite's recovery stops here.
+            while scanned < complete_frames {
+                wal.read_exact(&mut frame)?;
+                scanned += 1;
+                if frame[8..16] == header[16..24] {
+                    return Err(invalid(&format!(
+                        "WAL frame {scanned} belongs to this WAL generation but follows a \
+                         frame of another; refusing recovery that would drop it"
+                    )));
+                }
+            }
+            break;
         }
         state = checksum(&frame[..8], state, big_endian);
         state = checksum(&frame[24..], state, big_endian);
         if state != [be32(&frame[16..20]), be32(&frame[20..24])] {
-            return Err(invalid(
-                "invalid WAL frame checksum; refusing index quarantine",
-            ));
+            return Err(invalid(&format!(
+                "WAL frame {scanned} carries this WAL's salts but fails its checksum; \
+                 refusing recovery that would drop it"
+            )));
         }
-        committed = be32(&frame[4..8]) != 0;
+        let page = be32(&frame[..4]);
+        if matches!(page, 0 | u32::MAX) {
+            return Err(invalid(&format!(
+                "WAL frame {scanned} names invalid page {page}"
+            )));
+        }
+        pending.push(page);
+        let database_pages = be32(&frame[4..8]);
+        if database_pages != 0 {
+            prefix.pages.append(&mut pending);
+            prefix.frames = u32::try_from(prefix.pages.len())
+                .map_err(|_| invalid("WAL frame count exceeds a WAL index"))?;
+            prefix.database_pages = database_pages;
+            prefix.checksum = state;
+        }
     }
-    if !committed {
-        return Err(invalid("uncommitted WAL tail; refusing index quarantine"));
+    Ok(prefix)
+}
+
+/// Validate the WAL before its poisoned index is set aside for the engine to
+/// rebuild (see [`scan_committed_wal`] for what is dropped and what refuses).
+fn validate_wal(main: &mut File, wal: &mut File) -> io::Result<()> {
+    scan_committed_wal(main, wal).map(|_| ())
+}
+
+/// Bytes in one shared-memory WAL-index segment.
+const WAL_INDEX_SEGMENT_BYTES: usize = 32 * 1024;
+/// The WAL-index header (two copies) and checkpoint information.
+const WAL_INDEX_HEADER_BYTES: usize = 136;
+/// Frames indexed by the first segment, after its header.
+const WAL_INDEX_FIRST_SEGMENT_FRAMES: u32 = 4062;
+/// Frames indexed by every later segment.
+const WAL_INDEX_SEGMENT_FRAMES: u32 = 4096;
+/// Offset of each segment's hash table, after its page array.
+const WAL_INDEX_HASH_OFFSET: usize = 16 * 1024;
+const WAL_INDEX_HASH_SLOTS: u32 = 8192;
+const WAL_INDEX_READ_MARK_UNUSED: u32 = u32::MAX;
+
+/// Verify, after a private recovery rebuilt the WAL index beside `path`, that
+/// the index exposes exactly the committed frames SQLite's recovery rule finds
+/// in the WAL, independently of the engine that wrote it. A checksummed header
+/// is not enough: the header must bind this WAL (page size, checksum order,
+/// salts, last commit, its page count and checksum), claim no checkpointed
+/// frames (the main file is unchanged), and every committed frame must be in
+/// the page array and reachable through its hash chain, so readers find every
+/// committed page. The layout is SQLite's (native-endian scalars; salts are
+/// the WAL's raw bytes), which the engine shares with stock SQLite readers.
+///
+/// Returns the SHA-256 (lowercase hex) of the index bytes it verified, so a
+/// caller can bind them to the bytes it installs.
+///
+/// # Errors
+/// Returns an error when the family cannot be read, the WAL fails
+/// [`scan_committed_wal`], or the index differs from the WAL in any of the
+/// ways above.
+pub fn verify_recovered_index(path: &Path) -> io::Result<String> {
+    let mut main = open_regular(path, false)?;
+    let mut wal = open_regular(&sidecar(path, "-wal"), false)?;
+    let mut shm = open_regular(&sidecar(path, "-shm"), false)?;
+    let prefix = scan_committed_wal(&mut main, &mut wal)?;
+    let mut index = Vec::new();
+    shm.read_to_end(&mut index)?;
+    if index.len() < WAL_INDEX_HEADER_BYTES {
+        return Err(invalid("recovered WAL index is shorter than its header"));
+    }
+    verify_index_header(&index, &prefix)?;
+    verify_index_frames(&index, &prefix)?;
+    Ok(crate::util::hex_encode(&Sha256::digest(&index)))
+}
+
+/// A native-endian WAL-index scalar.
+fn index_u32(index: &[u8], offset: usize) -> u32 {
+    u32::from_ne_bytes(index[offset..offset + 4].try_into().expect("u32 field"))
+}
+
+/// The header and checkpoint information of [`verify_recovered_index`].
+fn verify_index_header(index: &[u8], prefix: &CommittedWalPrefix) -> io::Result<()> {
+    let native = |offset: usize| index_u32(index, offset);
+    if index[..48] != index[48..96] || native(0) != 3_007_000 || index[12] != 1 {
+        return Err(invalid(
+            "recovered WAL index header is uninitialized or its two copies disagree",
+        ));
+    }
+    if checksum(&index[..40], [0, 0], cfg!(target_endian = "big")) != [native(40), native(44)] {
+        return Err(invalid("recovered WAL index header checksum mismatch"));
+    }
+    let encoded_page_size = if prefix.page_size == 65_536 {
+        1
+    } else {
+        u16::try_from(prefix.page_size).map_err(|_| invalid("WAL page size"))?
+    };
+    if index[13] != u8::from(prefix.big_endian)
+        || u16::from_ne_bytes([index[14], index[15]]) != encoded_page_size
+        || index[32..40] != prefix.salts
+    {
+        return Err(invalid(
+            "recovered WAL index does not describe this WAL's page size, checksum order and salts",
+        ));
+    }
+    if native(16) != prefix.frames {
+        return Err(invalid(&format!(
+            "recovered WAL index exposes {} frames, but the WAL's committed prefix has {}",
+            native(16),
+            prefix.frames
+        )));
+    }
+    if prefix.frames > 0
+        && (native(20) != prefix.database_pages || [native(24), native(28)] != prefix.checksum)
+    {
+        return Err(invalid(
+            "recovered WAL index does not end at the WAL's last commit",
+        ));
+    }
+    // A reader may skip frames the index says were copied into the main file.
+    if native(96) != 0 {
+        return Err(invalid(
+            "recovered WAL index claims checkpointed frames, but the main file is unchanged",
+        ));
+    }
+    for slot in 0..5 {
+        let mark = native(100 + 4 * slot);
+        if mark != WAL_INDEX_READ_MARK_UNUSED && mark > prefix.frames {
+            return Err(invalid(&format!(
+                "recovered WAL index read mark {slot} ({mark}) is past the committed prefix"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The page array and hash chains of [`verify_recovered_index`]: every
+/// committed frame is mapped to its page and reachable from its hash slot.
+fn verify_index_frames(index: &[u8], prefix: &CommittedWalPrefix) -> io::Result<()> {
+    for (frame, &page) in (1..=prefix.frames).zip(&prefix.pages) {
+        let (segment, local) = if frame <= WAL_INDEX_FIRST_SEGMENT_FRAMES {
+            (0, frame)
+        } else {
+            let later = frame - WAL_INDEX_FIRST_SEGMENT_FRAMES - 1;
+            (
+                1 + later / WAL_INDEX_SEGMENT_FRAMES,
+                later % WAL_INDEX_SEGMENT_FRAMES + 1,
+            )
+        };
+        let base = usize::try_from(segment).map_err(|_| invalid("WAL index segment"))?
+            * WAL_INDEX_SEGMENT_BYTES;
+        if index.len() < base + WAL_INDEX_SEGMENT_BYTES {
+            return Err(invalid(&format!(
+                "recovered WAL index has no segment for frame {frame}"
+            )));
+        }
+        let array = base
+            + if segment == 0 {
+                WAL_INDEX_HEADER_BYTES
+            } else {
+                0
+            };
+        let local_index = usize::try_from(local).map_err(|_| invalid("WAL index entry"))?;
+        let mapped = index_u32(index, array + 4 * (local_index - 1));
+        if mapped != page {
+            return Err(invalid(&format!(
+                "recovered WAL index maps frame {frame} to page {mapped}, but the frame holds page {page}"
+            )));
+        }
+        let hash = base + WAL_INDEX_HASH_OFFSET;
+        let mut slot = page.wrapping_mul(383) & (WAL_INDEX_HASH_SLOTS - 1);
+        let mut reachable = false;
+        for _ in 0..WAL_INDEX_HASH_SLOTS {
+            let at = hash + 2 * usize::try_from(slot).map_err(|_| invalid("hash slot"))?;
+            let value = u16::from_ne_bytes([index[at], index[at + 1]]);
+            if value == 0 {
+                break;
+            }
+            if u32::from(value) == local {
+                reachable = true;
+                break;
+            }
+            slot = (slot + 1) & (WAL_INDEX_HASH_SLOTS - 1);
+        }
+        if !reachable {
+            return Err(invalid(&format!(
+                "recovered WAL index cannot reach frame {frame} (page {page}) through its hash table"
+            )));
+        }
     }
     Ok(())
 }
@@ -1383,43 +1586,6 @@ pub mod tests {
         target_os = "ios"
     ))]
     use crate::franken_sync::{Connection, SqliteValue, compat};
-
-    #[test]
-    fn recovery_556_frame_free_probe_preserves_header_only_wals() {
-        let root = tempfile::tempdir().unwrap();
-        for length in [None, Some(0), Some(1), Some(31), Some(32)] {
-            let db = root.path().join(format!("wal-{length:?}.db"));
-            let wal = sidecar(&db, "-wal");
-            if let Some(length) = length {
-                fs::write(&wal, vec![0_u8; length]).unwrap();
-            }
-            let before = fs::read(&wal).ok();
-            require_frame_free_recovery(&db).unwrap();
-            assert_eq!(fs::read(&wal).ok(), before);
-            assert!(!db.exists());
-            assert!(!sidecar(&db, "-shm").exists());
-        }
-    }
-
-    #[test]
-    fn recovery_556_frame_bearing_wal_refuses_without_opening_database() {
-        let root = tempfile::tempdir().unwrap();
-        for length in [33, 56, 568, 4_152, 8_272] {
-            let db = root.path().join(format!("framed-{length}.db"));
-            let wal = sidecar(&db, "-wal");
-            let bytes = vec![0x55_u8; length];
-            fs::write(&wal, &bytes).unwrap();
-            let error = require_frame_free_recovery(&db).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("engine recovery refused before opening")
-            );
-            assert_eq!(fs::read(&wal).unwrap(), bytes);
-            assert!(!db.exists());
-            assert!(!sidecar(&db, "-shm").exists());
-        }
-    }
 
     const CRASH_STAGE_ENV: &str = "BR_TEST_507_CRASH_STAGE";
 
@@ -2694,36 +2860,108 @@ pub mod tests {
         [header.to_vec(), frame].concat()
     }
 
+    /// A WAL of `frames` (page, commit size, salts-of-this-generation) whose
+    /// rolling checksum is valid through every frame of this generation.
+    fn wal_with_frames(big_endian: bool, frames: &[(u32, u32, bool)]) -> Vec<u8> {
+        let header = wal_header(4096, big_endian);
+        let mut state = [be32(&header[24..28]), be32(&header[28..32])];
+        let mut wal = header.to_vec();
+        for &(page, commit, current) in frames {
+            let mut frame = vec![0; 24 + 4096];
+            frame[..4].copy_from_slice(&page.to_be_bytes());
+            frame[4..8].copy_from_slice(&commit.to_be_bytes());
+            frame[8..16].copy_from_slice(&header[16..24]);
+            if !current {
+                frame[8] ^= 0xff;
+            }
+            frame[24..28].copy_from_slice(&page.to_be_bytes());
+            let chained = checksum(&frame[..8], state, big_endian);
+            let chained = checksum(&frame[24..], chained, big_endian);
+            if current {
+                state = chained;
+            }
+            frame[16..20].copy_from_slice(&chained[0].to_be_bytes());
+            frame[20..24].copy_from_slice(&chained[1].to_be_bytes());
+            wal.extend_from_slice(&frame);
+        }
+        wal
+    }
+
+    fn scan(db: &Path, wal: &[u8]) -> io::Result<CommittedWalPrefix> {
+        fs::write(sidecar(db, "-wal"), wal).unwrap();
+        scan_committed_wal(
+            &mut File::open(db).unwrap(),
+            &mut File::open(sidecar(db, "-wal")).unwrap(),
+        )
+    }
+
+    /// #507: the quarantine's WAL check follows SQLite's recovery rule rather
+    /// than refusing every imperfect tail. Tails SQLite drops (an uncommitted
+    /// transaction, a partial last frame, an older generation's frames) never
+    /// held a commit a reader saw, so they are dropped and the committed
+    /// prefix is kept. Damage the rule would also drop but that cannot be
+    /// told apart from lost committed data still refuses.
     #[test]
-    fn strict_wal_validation_rejects_corrupt_partial_and_uncommitted_tails() {
+    fn wal_validation_keeps_the_committed_prefix_and_refuses_ambiguous_damage() {
         let (_temp, db, _) = fixture();
-        let wal_path = sidecar(&db, "-wal");
         for big_endian in [false, true] {
-            let valid = one_frame_wal(true, big_endian);
-            fs::write(&wal_path, &valid).unwrap();
+            let committed = wal_with_frames(big_endian, &[(1, 0, true), (2, 3, true)]);
+            let prefix = scan(&db, &committed).unwrap();
+            assert_eq!((prefix.frames, prefix.database_pages), (2, 3));
+            assert_eq!(prefix.pages, [1, 2]);
+            let stored = &committed[32 + 4120 + 16..32 + 4120 + 24];
+            assert_eq!(prefix.checksum, [be32(&stored[..4]), be32(&stored[4..])]);
             assert!(
                 validate_wal(
                     &mut File::open(&db).unwrap(),
-                    &mut File::open(&wal_path).unwrap()
+                    &mut File::open(sidecar(&db, "-wal")).unwrap()
                 )
                 .is_ok()
             );
-            let mut corrupt = valid.clone();
-            corrupt[56] ^= 1;
-            let mut wrong_salt = valid.clone();
-            wrong_salt[40] ^= 1;
-            let partial = valid[..valid.len() - 1].to_vec();
-            for invalid in [
-                corrupt,
-                wrong_salt,
-                partial,
-                one_frame_wal(false, big_endian),
+
+            for (tail, label) in [
+                (
+                    wal_with_frames(big_endian, &[(1, 0, true), (2, 3, true), (3, 0, true)]),
+                    "uncommitted",
+                ),
+                (
+                    wal_with_frames(big_endian, &[(1, 0, true), (2, 3, true), (3, 4, false)]),
+                    "older generation",
+                ),
+                (
+                    [committed.as_slice(), &[0x5a; 100]].concat(),
+                    "partial frame",
+                ),
             ] {
-                fs::write(&wal_path, &invalid).unwrap();
+                let prefix = scan(&db, &tail).unwrap_or_else(|error| panic!("{label}: {error}"));
+                assert_eq!(prefix.frames, 2, "{label}");
+                assert_eq!(prefix.pages, [1, 2], "{label}");
+            }
+            let uncommitted_only =
+                scan(&db, &wal_with_frames(big_endian, &[(1, 0, true)])).unwrap();
+            assert_eq!(uncommitted_only.frames, 0);
+            assert!(uncommitted_only.pages.is_empty());
+
+            let mut corrupt_last = committed.clone();
+            corrupt_last[32 + 4120 + 30] ^= 1;
+            let mut corrupt_first = committed.clone();
+            corrupt_first[32 + 16] ^= 1;
+            let resumed = wal_with_frames(big_endian, &[(1, 1, true), (2, 3, false), (3, 3, true)]);
+            for (damaged, expected) in [
+                (corrupt_last, "fails its checksum"),
+                (corrupt_first, "fails its checksum"),
+                (resumed, "follows a frame of another"),
+                (
+                    wal_with_frames(big_endian, &[(0, 1, true)]),
+                    "invalid page 0",
+                ),
+            ] {
+                let error = scan(&db, &damaged).unwrap_err();
+                assert!(error.to_string().contains(expected), "{error}");
                 assert!(
                     validate_wal(
                         &mut File::open(&db).unwrap(),
-                        &mut File::open(&wal_path).unwrap()
+                        &mut File::open(sidecar(&db, "-wal")).unwrap()
                     )
                     .is_err()
                 );
@@ -3077,6 +3315,159 @@ pub mod tests {
             .execute("INSERT INTO issues VALUES ('writes-work-again')")
             .unwrap();
         writer.close_without_checkpoint_in_place().unwrap();
+    }
+
+    /// Edit the first WAL-index header copy, re-seal its native checksum and
+    /// mirror it, so a tampered index is caught by its content, not by a
+    /// stale checksum.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    fn reseal_index_header(index: &mut [u8], edit: impl FnOnce(&mut [u8])) {
+        edit(&mut index[..48]);
+        let sum = checksum(&index[..40], [0, 0], cfg!(target_endian = "big"));
+        index[40..44].copy_from_slice(&sum[0].to_ne_bytes());
+        index[44..48].copy_from_slice(&sum[1].to_ne_bytes());
+        index.copy_within(..48, 48);
+    }
+
+    /// #507: before a recovered index is published, it must expose exactly
+    /// the WAL's committed frames. The engine's own rebuild passes; an index
+    /// that hides the last commit, claims a checkpoint that never happened,
+    /// maps or hashes a frame wrongly, or binds other salts does not.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    #[test]
+    fn recovered_index_verification_requires_every_committed_frame() {
+        if run_recovery_test_in_subprocess(
+            "franken_sync::wal_index::tests::recovered_index_verification_requires_every_committed_frame",
+        ) {
+            return;
+        }
+        let (_temp, db) = tracker_with_uncheckpointed_rows();
+        poison_tracker(&db);
+        assert!(verify_recovered_index(&db).is_err());
+        recover_and_close_without_payload_changes(&db);
+        verify_recovered_index(&db).unwrap();
+        let shm_path = sidecar(&db, "-shm");
+        let rebuilt = fs::read(&shm_path).unwrap();
+        let frames = u32::from_ne_bytes(rebuilt[16..20].try_into().unwrap());
+        assert!(frames > 1, "the fixture commits several WAL frames");
+        let first_page = u32::from_ne_bytes(rebuilt[136..140].try_into().unwrap());
+        let mut hidden_commit = rebuilt.clone();
+        reseal_index_header(&mut hidden_commit, |header| {
+            header[16..20].copy_from_slice(&(frames - 1).to_ne_bytes());
+        });
+        let mut backfilled = rebuilt.clone();
+        backfilled[96..100].copy_from_slice(&frames.to_ne_bytes());
+        let mut remapped = rebuilt.clone();
+        remapped[136..140].copy_from_slice(&(first_page + 1).to_ne_bytes());
+        let mut unhashed = rebuilt.clone();
+        unhashed[16 * 1024..32 * 1024].fill(0);
+        let mut foreign = rebuilt.clone();
+        reseal_index_header(&mut foreign, |header| header[32] ^= 1);
+        for (index, expected) in [
+            (hidden_commit, "exposes"),
+            (backfilled, "checkpointed"),
+            (remapped, "maps frame 1 "),
+            (unhashed, "cannot reach frame 1 "),
+            (foreign, "salts"),
+        ] {
+            fs::write(&shm_path, &index).unwrap();
+            let error = verify_recovered_index(&db).unwrap_err();
+            assert!(error.to_string().contains(expected), "{expected}: {error}");
+        }
+        fs::write(&shm_path, &rebuilt).unwrap();
+        assert_eq!(
+            verify_recovered_index(&db).unwrap(),
+            crate::util::hex_encode(&Sha256::digest(&rebuilt))
+        );
+    }
+
+    /// The page array and hash table of the second and later WAL-index
+    /// segments, as the engine writes them, for a WAL past the first segment.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    #[test]
+    fn recovered_index_verification_follows_frames_into_later_segments() {
+        if run_recovery_test_in_subprocess(
+            "franken_sync::wal_index::tests::recovered_index_verification_follows_frames_into_later_segments",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("large.db");
+        let mut connection = Connection::open(db.to_string_lossy().into_owned()).unwrap();
+        connection.execute("PRAGMA journal_mode = WAL").unwrap();
+        connection.execute("PRAGMA wal_autocheckpoint = 0").unwrap();
+        connection
+            .execute("CREATE TABLE rows (id INTEGER PRIMARY KEY, body TEXT)")
+            .unwrap();
+        connection
+            .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        // Each autocommit transaction appends at least one frame.
+        for id in 0..4_200_i64 {
+            connection
+                .execute_with_params(
+                    "INSERT INTO rows VALUES (?1, ?2)",
+                    &[SqliteValue::from(id), SqliteValue::from("x".repeat(64))],
+                )
+                .unwrap();
+        }
+        connection.close_without_checkpoint_in_place().unwrap();
+        drop(connection);
+        fs::rename(sidecar(&db, "-shm"), temp.path().join("retained-shm")).unwrap();
+        let main_before = fs::read(&db).unwrap();
+        let wal_before = fs::read(sidecar(&db, "-wal")).unwrap();
+        let retained = File::open(&db).unwrap();
+        let recovered = Connection::open_existing_with_expected_identity(
+            db.to_string_lossy().into_owned(),
+            identity(&retained).unwrap(),
+        )
+        .unwrap();
+        let count = recovered.query_row("SELECT count(*) FROM rows").unwrap();
+        assert_eq!(count.get(0).and_then(SqliteValue::as_integer), Some(4_200));
+        recovered.close().unwrap();
+        assert_eq!(fs::read(&db).unwrap(), main_before);
+        assert_eq!(fs::read(sidecar(&db, "-wal")).unwrap(), wal_before);
+        verify_recovered_index(&db).unwrap();
+        let shm_path = sidecar(&db, "-shm");
+        let rebuilt = fs::read(&shm_path).unwrap();
+        let frames = u32::from_ne_bytes(rebuilt[16..20].try_into().unwrap());
+        assert!(
+            frames > 4_062,
+            "only {frames} frames: the WAL must reach segment 1"
+        );
+        // Frame 4063 is the first entry of segment 1's page array.
+        let mut remapped = rebuilt.clone();
+        let entry = 32 * 1024;
+        let page = u32::from_ne_bytes(remapped[entry..entry + 4].try_into().unwrap());
+        remapped[entry..entry + 4].copy_from_slice(&(page + 1).to_ne_bytes());
+        fs::write(&shm_path, &remapped).unwrap();
+        let error = verify_recovered_index(&db).unwrap_err();
+        assert!(error.to_string().contains("maps frame 4063 "), "{error}");
+        let mut unhashed = rebuilt.clone();
+        unhashed[32 * 1024 + 16 * 1024..64 * 1024].fill(0);
+        fs::write(&shm_path, &unhashed).unwrap();
+        let error = verify_recovered_index(&db).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot reach frame 4063 "),
+            "{error}"
+        );
+        fs::write(&shm_path, &rebuilt).unwrap();
+        verify_recovered_index(&db).unwrap();
     }
 
     #[cfg(any(
