@@ -692,19 +692,18 @@ fn sole_opener_contention_does_not_latch_startup_recovery_532() {
 
     // No explicit recover, receipt removal, or sidecar replacement intervenes.
     // The next writing command recovers; it leaves titles and count alone.
-    // Since #585 a read refuses while JSONL awaits import, and this fixture's
-    // records were never exported, so the rest of the test keeps JSONL out.
-    let quiet = ["--json", "--no-auto-import", "--no-auto-flush"];
+    // Its auto-flush publishes the never-exported records over the empty init
+    // JSONL and records that file's first receipt, so plain reads and writes
+    // follow without importing anything.
     succeeds(
         &workspace,
-        &[&["update", id.as_str(), "--priority", "1"][..], &quiet[..]].concat(),
+        &["update", id.as_str(), "--priority", "1", "--json"],
         "released_opener_update_532",
     );
-    let list = succeeds(
-        &workspace,
-        &[&["list"][..], &quiet[..]].concat(),
-        "released_opener_532",
-    );
+    let exported = fs::read_to_string(workspace.root.join(".beads/issues.jsonl")).unwrap();
+    assert_eq!(exported.lines().count(), 3, "{exported}");
+    assert_eq!(exported.matches(WAL_ONLY_TITLE).count(), 3, "{exported}");
+    let list = succeeds(&workspace, &["list", "--json"], "released_opener_532");
     let issues = list["issues"].as_array().expect("issue list");
     assert_eq!(issues.len(), 3);
     assert!(issues.iter().all(|issue| issue["title"] == WAL_ONLY_TITLE));
@@ -719,14 +718,10 @@ fn sole_opener_contention_does_not_latch_startup_recovery_532() {
 
     let created = succeeds(
         &workspace,
-        &[&["create", "after sole opener release"][..], &quiet[..]].concat(),
+        &["create", "after sole opener release", "--json"],
         "released_opener_create_532",
     );
-    let listed = succeeds(
-        &workspace,
-        &[&["list"][..], &quiet[..]].concat(),
-        "released_opener_final_532",
-    );
+    let listed = succeeds(&workspace, &["list", "--json"], "released_opener_final_532");
     let issues = listed["issues"].as_array().expect("issue list");
     assert_eq!(issues.len(), 4);
     assert!(issues.iter().any(|issue| issue["id"] == created["id"]));
