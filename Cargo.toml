@@ -174,7 +174,7 @@ cap-primitives = "=4.0.3"
 # `exit()` path runs atexit/TLS teardown after `ExitProcess` has already
 # terminated every other thread, and any destructor that joins one of those
 # threads aborts with 0xC0000409, corrupting the exit code.
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
