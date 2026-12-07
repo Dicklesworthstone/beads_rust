@@ -7,7 +7,9 @@
 mod common;
 
 use beads_rust::franken_sync::{Connection, SqliteValue};
-use common::cli::{BrRun, BrWorkspace, parse_created_id, run_br, run_br_with_env};
+use common::cli::{
+    BrRun, BrWorkspace, extract_json_payload, parse_created_id, run_br, run_br_with_env,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -1134,4 +1136,128 @@ fn read_waits_out_an_in_flight_jsonl_publication_instead_of_refusing() {
         "inflight_read_after_writers",
     );
     assert_eq!(show_title(&run), "Settled title");
+}
+
+/// Read every issue with a plain `list --json` and compare the ids. Since
+/// GitHub #585 a read refuses while issues.jsonl awaits an import, so this
+/// also proves that the earlier writes left no JSONL change pending.
+fn assert_lists_exactly(workspace: &BrWorkspace, expected: &[String], label: &str) {
+    let run = run_success(workspace, &["list", "--json"], label);
+    let list: Value = serde_json::from_str(&extract_json_payload(&run.stdout))
+        .unwrap_or_else(|err| panic!("{label}: list JSON: {err}\n{}", run.stdout));
+    let mut listed = list["issues"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{label}: no issues array: {list}"))
+        .iter()
+        .map(|issue| issue["id"].as_str().expect("issue id").to_owned())
+        .collect::<Vec<_>>();
+    listed.sort();
+    let mut expected = expected.to_vec();
+    expected.sort();
+    assert_eq!(listed, expected, "{label}");
+}
+
+fn create_unexported(workspace: &BrWorkspace, title: &str, label: &str) -> String {
+    create_issue(
+        workspace,
+        &["create", title, "--no-auto-flush", "--no-auto-import"],
+        label,
+    )
+}
+
+fn issues_jsonl(workspace: &BrWorkspace) -> PathBuf {
+    workspace.root.join(".beads").join("issues.jsonl")
+}
+
+/// The first export after `br init` records the receipt for the empty
+/// issues.jsonl init wrote, even when no earlier write imported it. Writes
+/// with `--no-auto-import` skip the startup import that normally records it,
+/// and the next plain write skips it too because local changes are pending.
+/// Its auto-flush then published the JSONL as an unimported source, and every
+/// later read refused with "JSONL changes requiring import".
+#[test]
+fn first_export_after_unimported_writes_records_the_jsonl_receipt() {
+    let workspace = BrWorkspace::new();
+    run_success(&workspace, &["init"], "first_receipt_init");
+    let ids = (0..3)
+        .map(|n| {
+            create_unexported(
+                &workspace,
+                &format!("unexported {n}"),
+                &format!("first_receipt_create_{n}"),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fs::read(issues_jsonl(&workspace)).expect("read issues.jsonl"),
+        b"",
+        "nothing was exported yet"
+    );
+
+    run_success(
+        &workspace,
+        &["update", ids[0].as_str(), "--priority", "1"],
+        "first_receipt_update",
+    );
+    let jsonl = fs::read_to_string(issues_jsonl(&workspace)).expect("read issues.jsonl");
+    assert_eq!(jsonl.lines().count(), 3, "{jsonl}");
+    assert_lists_exactly(&workspace, &ids, "first_receipt_list");
+
+    // Later plain writes and reads keep working on the recorded receipt.
+    let mut ids = ids;
+    ids.push(create_issue(
+        &workspace,
+        &["create", "after the first export"],
+        "first_receipt_create_after",
+    ));
+    assert_lists_exactly(&workspace, &ids, "first_receipt_list_after");
+}
+
+/// Control: the creates skip only the flush, so the first one imports the
+/// empty init file at startup and records the receipt the usual way.
+#[test]
+fn first_export_after_unflushed_writes_keeps_the_startup_receipt() {
+    let workspace = BrWorkspace::new();
+    run_success(&workspace, &["init"], "startup_receipt_init");
+    let ids = (0..3)
+        .map(|n| {
+            create_issue(
+                &workspace,
+                &["create", &format!("unflushed {n}"), "--no-auto-flush"],
+                &format!("startup_receipt_create_{n}"),
+            )
+        })
+        .collect::<Vec<_>>();
+    run_success(
+        &workspace,
+        &["update", ids[0].as_str(), "--priority", "1"],
+        "startup_receipt_update",
+    );
+    assert_lists_exactly(&workspace, &ids, "startup_receipt_list");
+}
+
+/// Control: a plain create has already exported once and recorded the
+/// receipt; later unimported, unflushed creates then flush incrementally.
+#[test]
+fn first_export_already_receipted_flushes_later_unimported_writes() {
+    let workspace = BrWorkspace::new();
+    run_success(&workspace, &["init"], "receipted_init");
+    let mut ids = vec![create_issue(
+        &workspace,
+        &["create", "flushed"],
+        "receipted_create_plain",
+    )];
+    for n in 0..2 {
+        ids.push(create_unexported(
+            &workspace,
+            &format!("unexported {n}"),
+            &format!("receipted_create_{n}"),
+        ));
+    }
+    run_success(
+        &workspace,
+        &["update", ids[0].as_str(), "--priority", "1"],
+        "receipted_update",
+    );
+    assert_lists_exactly(&workspace, &ids, "receipted_list");
 }

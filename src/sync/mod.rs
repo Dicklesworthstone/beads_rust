@@ -15312,6 +15312,61 @@ fn acquire_jsonl_authority_unless_provided(
     blocking_jsonl_family_write_lock_with_timeout(jsonl_path, None).map(Some)
 }
 
+/// Record the first JSONL receipt before an automatic export publishes over
+/// the empty issues.jsonl a fresh `br init` wrote.
+///
+/// A writer records that receipt before exporting over the file, and CLI
+/// writers normally do so through their startup auto-import. That import does
+/// not run under `--no-auto-import`, and once local changes are pending it is
+/// skipped as a JSONL/DB conflict, although an empty file holds nothing to
+/// conflict with. The export would then run without a trusted receipt and
+/// store its own publication as an unimported source, which every later read
+/// refuses as "JSONL changes requiring import". So when the file is still that
+/// empty, unobserved one, import it here, under the export's JSONL-family
+/// authority, exactly as the startup auto-import would have. Importing an
+/// empty source adds and changes no issue; it records the witness and the
+/// row receipts. Any other JSONL is left to the startup import and the
+/// export's own guards.
+fn record_first_jsonl_receipt_under_authority(
+    storage: &mut SqliteStorage,
+    beads_dir: &Path,
+    jsonl_path: &Path,
+    allow_external_jsonl: bool,
+    retention_days: Option<u64>,
+    jsonl_authority: &JsonlFamilyWriteLock,
+) -> Result<()> {
+    jsonl_authority.verify_jsonl_authority()?;
+    if !jsonl_path.is_file() || !jsonl_awaits_first_receipt(storage, jsonl_path)? {
+        return Ok(());
+    }
+    let source = capture_jsonl_source_snapshot(jsonl_path)?;
+    if source.size() != 0 {
+        return Ok(());
+    }
+    let import_config = ImportConfig {
+        skip_prefix_validation: true,
+        beads_dir: Some(beads_dir.to_path_buf()),
+        retention_days,
+        allow_external_jsonl,
+        show_progress: false,
+        ..Default::default()
+    };
+    let result = import_from_jsonl_snapshot_impl(
+        storage,
+        &source,
+        &import_config,
+        None,
+        ImportMode::Automatic,
+        None,
+    )?;
+    tracing::debug!(
+        imported_count = result.imported_count,
+        jsonl_path = %jsonl_path.display(),
+        "Recorded the first JSONL receipt before automatic export"
+    );
+    Ok(())
+}
+
 /// Result of an auto-flush operation.
 #[derive(Debug, Default)]
 pub struct AutoFlushResult {
@@ -15383,6 +15438,7 @@ pub fn auto_flush(
 /// # Errors
 ///
 /// Returns an error if the export fails.
+#[allow(clippy::too_many_lines)]
 pub fn auto_flush_with_authority(
     storage: &mut SqliteStorage,
     beads_dir: &Path,
@@ -15447,6 +15503,15 @@ pub fn auto_flush_with_authority(
         .ok_or_else(|| BeadsError::SyncConflict {
             message: "Auto-flush has no JSONL-family write authority".to_string(),
         })?;
+
+    record_first_jsonl_receipt_under_authority(
+        storage,
+        beads_dir,
+        jsonl_path,
+        allow_external_jsonl,
+        retention_days,
+        jsonl_authority,
+    )?;
 
     // Every automatic export publishes issues.history.jsonl before the issues
     // it describes (GitHub #576): the post-command flush, routed commands and
