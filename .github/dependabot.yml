@@ -18,6 +18,14 @@ updates:
     labels:
       - "dependencies"
       - "rust"
+    ignore:
+      # fastmcp-rust 0.14.0 (the optional `mcp` feature) pins asupersync
+      # =0.6.2, and br's MCP serve bridge hands it an asupersync Cx, so br's
+      # own asupersync must be that same version. Moving br alone to 0.7.0
+      # split the two and broke `--features mcp` (reverted after b1c00139).
+      # Remove this once a fastmcp-rust release depends on asupersync 0.7.
+      - dependency-name: "asupersync"
+        versions: [">= 0.7.0"]
     groups:
       # Engine crates share Rust types and must be upgraded as one family,
       # including breaking releases. CI validates the exact resolved pins.
