@@ -97,7 +97,7 @@ fsqlite-observability = { version = "=0.5.1" }
 # Match the SQLite family and the exact FastMCP pin so `--features mcp` builds
 # retain one Asupersync type identity at the server context boundary.
 # default-features = false mirrors fsqlite's own spec.
-asupersync = { version = "=0.7.0", default-features = false }
+asupersync = { version = "=0.6.2", default-features = false }
 
 # Serialization
 serde = { version = "1.0.229", features = ["derive"] }

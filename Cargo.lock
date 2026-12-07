@@ -266,9 +266,9 @@ dependencies = [
  "chacha20poly1305",
  "crc32fast",
  "crossbeam-queue",
- "franken-decision 0.6.0",
- "franken-evidence 0.6.0",
- "franken-kernel 0.6.0",
+ "franken-decision",
+ "franken-evidence",
+ "franken-kernel",
  "futures-lite",
  "getrandom 0.4.3",
  "hashbrown 0.17.1",
@@ -296,7 +296,7 @@ dependencies = [
  "smallvec",
  "socket2",
  "subtle",
- "sysinfo 0.39.6",
+ "sysinfo",
  "tempfile",
  "thiserror",
  "unicode-normalization",
@@ -306,58 +306,6 @@ dependencies = [
  "webpki-roots",
  "windows-sys 0.61.2",
  "x509-parser",
- "xattr",
- "zeroize",
-]
-
-[[package]]
-name = "asupersync"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd9be531765145b804069bc42322f736ef5b03e73717f0ff139110126eca7bf2"
-dependencies = [
- "aes-gcm",
- "base64 0.23.1",
- "bincode-next",
- "chacha20poly1305",
- "crc32fast",
- "crossbeam-queue",
- "franken-decision 0.7.0",
- "franken-evidence 0.7.0",
- "franken-kernel 0.7.0",
- "futures-lite",
- "getrandom 0.4.3",
- "hashbrown 0.17.1",
- "hex",
- "hmac",
- "js-sys",
- "libc",
- "memchr",
- "nix 0.31.4",
- "nkeys",
- "parking_lot 0.12.5",
- "pin-project",
- "polling",
- "portable-atomic",
- "prost",
- "rmp-serde",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.11.1",
- "signal-hook 0.4.6",
- "slab",
- "smallvec",
- "socket2",
- "subtle",
- "sysinfo 0.40.5",
- "tempfile",
- "thiserror",
- "unicode-normalization",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "windows-sys 0.61.2",
  "xattr",
  "zeroize",
 ]
@@ -447,7 +395,7 @@ version = "0.7.6"
 dependencies = [
  "anyhow",
  "assert_cmd",
- "asupersync 0.7.0",
+ "asupersync",
  "cap-primitives",
  "chrono",
  "clap",
@@ -1634,7 +1582,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "67cf048c5a66f950269c9e449e7005511d4c91777faa669c07d44f967f830e72"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync",
  "dirs",
  "fastmcp-core",
  "fastmcp-protocol",
@@ -1671,7 +1619,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4f5452ac2ce6c0d604cface73c54a3346b775e7e4f37cd765acca991e1d670a"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync",
  "chacha20poly1305",
  "getrandom 0.4.3",
  "hmac",
@@ -1717,7 +1665,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d227229a5dd303862b3ba087f67404bc5e7f7d933d6243ae21bd8e090700c800"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync",
  "fastmcp-client",
  "fastmcp-console",
  "fastmcp-core",
@@ -1735,7 +1683,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adfc52dd54b02130a3bc6bd7a684c9cc9a40d0d7fb8e875231e64e632c4d8972"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync",
  "base64 0.23.1",
  "cap-fs-ext",
  "cap-std",
@@ -1758,7 +1706,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c436ee2e2c6d9ac13f96b6cab1c390e1b0c8bfc0d57142328e7e22bca4e9706"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync",
  "fastmcp-core",
  "fastmcp-protocol",
  "rustix",
@@ -1842,19 +1790,8 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "956e18ba3100209106f822c5c2c461ec3b7593e6e3c6aeca42ace2f4b9030d8f"
 dependencies = [
- "franken-evidence 0.6.0",
- "franken-kernel 0.6.0",
- "serde",
-]
-
-[[package]]
-name = "franken-decision"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "890e526005830aa9e8421e0bff6d5ff5c9b373670717d8d3144d993f31a1dff1"
-dependencies = [
- "franken-evidence 0.7.0",
- "franken-kernel 0.7.0",
+ "franken-evidence",
+ "franken-kernel",
  "serde",
 ]
 
@@ -1869,29 +1806,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "franken-evidence"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a39a2796f4da0f2b58a9102f6418e5f910f6bb4db6f1a74094ba90d0ca2d9504"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "franken-kernel"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "613cf2a909466f1d8964018860814c64e959f2bef28289b0e6f56b247aeaaaed"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "franken-kernel"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5f87b64b45bc3951dc602ec21e0f9f92c8a924ee9db8a97730030a743386947"
 dependencies = [
  "serde",
 ]
@@ -1919,7 +1837,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc1f76a80cf39a38752787343499f6378269abe8314c4c665a641fe0b96bda71"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync",
  "bitflags 2.13.2",
  "fsqlite-ast",
  "fsqlite-core",
@@ -1971,7 +1889,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "999d03e5f0bbfafeabb41607dbf1747d3e7a2763fca493bbf516a866899340ce"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync",
  "blake3",
  "foldhash",
  "fsqlite-ast",
@@ -2098,7 +2016,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c367d6f64e50593a55a3191de4313e852a0d54af80df9e1aa6716351a9ac6e1"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync",
  "blake3",
  "crc32c",
  "crossbeam-epoch",
@@ -2138,7 +2056,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6278f72c1f28a2731a160ffe304f5a79682a13484661a454cf3c5c3ecce32ef"
 dependencies = [
  "argon2",
- "asupersync 0.6.2",
+ "asupersync",
  "blake3",
  "bumpalo",
  "chacha20poly1305",
@@ -2195,7 +2113,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53fe65fc0ea9698749c31995c93a99686fb58b9409e16500e265527741be383f"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync",
  "bitflags 2.13.2",
  "blake3",
  "fsqlite-error",
@@ -2215,7 +2133,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2b2837cb2c56fbf2d4ce9225a85df800acc14d794593bab4e3715d5afe9c25d"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync",
  "crossbeam-deque",
  "fsqlite-ast",
  "fsqlite-btree",
@@ -2240,7 +2158,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f9ee4c34255b26a3303a9af587c44497c9a24200f234b7488e9be9101648531"
 dependencies = [
  "advisory-lock",
- "asupersync 0.6.2",
+ "asupersync",
  "fsqlite-error",
  "fsqlite-observability",
  "fsqlite-types",
@@ -2258,7 +2176,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36d8c263a5044b045dad94daa5559bbd9a67a52cd43ea1ace69a0797dddece8d"
 dependencies = [
- "asupersync 0.6.2",
+ "asupersync",
  "blake3",
  "crc32c",
  "fsqlite-error",
@@ -5723,21 +5641,6 @@ name = "sysinfo"
 version = "0.39.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2071df9448915b71c4fe6d25deaf1c22f12bd234f01540b77312bb8e41361e6"
-dependencies = [
- "libc",
- "memchr",
- "ntapi",
- "objc2-core-foundation",
- "objc2-io-kit",
- "objc2-open-directory",
- "windows",
-]
-
-[[package]]
-name = "sysinfo"
-version = "0.40.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ebe31c61260d7bc4bfc204a2d096c428a4c9ef59ca48bfa693d17fec4f129ad"
 dependencies = [
  "libc",
  "memchr",
