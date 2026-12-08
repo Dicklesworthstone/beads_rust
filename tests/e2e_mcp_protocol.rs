@@ -12,6 +12,7 @@
 //! `--all-features`).
 #![cfg(all(unix, feature = "mcp"))]
 
+use beads_rust::storage::schema::CURRENT_SCHEMA_VERSION;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -645,7 +646,7 @@ fn serve_release_upgrade_reads_preserve_database_authority_and_guarded_undo() {
 
     let plan = cli_json(root, &["doctor", "migrate-schema", "plan"]);
     assert_eq!(plan["from_version"], 19);
-    assert_eq!(plan["to_version"], 19);
+    assert_eq!(plan["to_version"], CURRENT_SCHEMA_VERSION);
     assert_eq!(plan["eligible"], true);
     let applied = cli_json(
         root,

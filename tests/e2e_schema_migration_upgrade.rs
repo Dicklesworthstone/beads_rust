@@ -1213,10 +1213,19 @@ fn released_schema19_plan_apply_undo_preserves_every_original_value() {
     assert_eq!(heal["migration_eligible"], true);
     assert_eq!(heal["from_version"], 19);
     assert_eq!(heal["to_version"], current_schema_version());
+    // An older source previews the reviewed migration's own plan, which
+    // carries the downgrade warning.
     assert!(
-        heal["note"]
+        heal["planned_action"]
             .as_str()
-            .is_some_and(|note| note.contains("not a safe downgrade"))
+            .is_some_and(|action| action.starts_with("reviewed in-place migration 19 -> ")),
+        "{heal}"
+    );
+    assert!(
+        heal["migration_plan"]["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("not a safe downgrade")),
+        "{heal}"
     );
     assert_eq!(schema19_tracker_files(&beads), source_files);
 
@@ -1236,7 +1245,9 @@ fn released_schema19_plan_apply_undo_preserves_every_original_value() {
     assert!(plan["forecast"]["schema19_runtime_upgrade"].is_null());
     assert_eq!(plan["forecast"]["gate_reporter_columns_added"], true);
     assert_eq!(plan["forecast"]["comment_revisions_added"], true);
-    assert_eq!(plan["forecast"]["dependency_type_key_added"], false);
+    // Schema 19 already keys dependencies by type; the forecast serializes
+    // this flag only when an upgrade adds that key.
+    assert!(plan["forecast"].get("dependency_type_key_added").is_none());
     assert_eq!(
         heal["migration_plan"]["forecast"]["gate_reporter_columns_added"],
         true
@@ -1481,28 +1492,82 @@ fn released_schema19_unknown_layouts_refuse_without_a_noop_or_source_mutation() 
         edit_schema19_fixture(&workspace, &[sql]);
         let beads = workspace.root.join(".beads");
         let before = schema19_tracker_files(&beads);
-        for args in [
-            vec!["doctor", "migrate-schema", "plan", "--json"],
-            vec!["doctor", "migrate-schema", "heal", "--dry-run", "--json"],
-        ] {
-            let run = run_br(&workspace, args, &format!("release19_{name}_refusal"));
-            let output: Value = serde_json::from_str(&run.stdout).expect("structured refusal");
-            assert!(!run.status.success(), "unknown layout accepted: {output}");
-            assert_eq!(output["error"]["code"], "CONFIG_ERROR");
-            assert!(
-                !output
-                    .get("heal_needed")
-                    .is_some_and(|needed| needed == false)
-            );
-            assert!(
-                !output
-                    .get("migration_eligible")
-                    .is_some_and(|eligible| eligible == true)
-            );
-            assert!(output.get("plan_token").is_none());
-            assert_eq!(schema19_tracker_files(&beads), before);
-        }
+        let run = run_br(
+            &workspace,
+            ["doctor", "migrate-schema", "plan", "--json"],
+            &format!("release19_{name}_refusal"),
+        );
+        let output: Value = serde_json::from_str(&run.stdout).expect("structured refusal");
+        assert!(!run.status.success(), "unknown layout accepted: {output}");
+        assert_eq!(output["error"]["code"], "CONFIG_ERROR");
+        assert!(output.get("plan_token").is_none());
+        assert_eq!(schema19_tracker_files(&beads), before);
+        let refusal = output["error"]["message"].as_str().expect("refusal reason");
+
+        let preview = run_br(
+            &workspace,
+            ["doctor", "migrate-schema", "heal", "--dry-run", "--json"],
+            &format!("release19_{name}_preview"),
+        );
+        assert_schema19_heal_preview_reports_refusal(&preview, refusal);
+        assert_eq!(schema19_tracker_files(&beads), before);
+
+        // The refusal the preview reports is the one a real heal enforces.
+        // Establish the engine's frame-free WAL first, as the refused-writer
+        // checks do; every durable byte must then stay exact.
+        let baseline =
+            Connection::open(beads.join("beads.db").to_string_lossy().into_owned()).unwrap();
+        baseline.query("SELECT 1").unwrap();
+        baseline.close().unwrap();
+        let durable = workflow_schema19_durable_files(&workspace);
+        let healed = run_br(
+            &workspace,
+            ["doctor", "migrate-schema", "heal", "--json"],
+            &format!("release19_{name}_heal"),
+        );
+        assert!(
+            !healed.status.success(),
+            "unknown layout healed: {} {}",
+            healed.stdout,
+            healed.stderr
+        );
+        assert!(
+            format!("{}{}", healed.stdout, healed.stderr).contains(
+                refusal
+                    .strip_prefix("Configuration error: ")
+                    .unwrap_or(refusal)
+            ),
+            "{} {}",
+            healed.stdout,
+            healed.stderr
+        );
+        assert_eq!(workflow_schema19_durable_files(&workspace), durable);
+        assert!(!beads.join(".br_recovery/schema-migrations").exists());
     }
+}
+
+/// `plan` refuses an ineligible schema-19 source outright. Since schema 19
+/// became an older source, `heal --dry-run` reports that refusal instead of
+/// failing: it succeeds without eligibility, plan or token, and names the
+/// planner's own reason as the action a heal would take.
+fn assert_schema19_heal_preview_reports_refusal(run: &BrRun, plan_refusal: &str) {
+    assert!(run.status.success(), "{} {}", run.stdout, run.stderr);
+    let preview: Value = serde_json::from_str(&run.stdout).expect("structured heal preview");
+    assert_eq!(preview["dry_run"], true, "{preview}");
+    assert_eq!(preview["heal_needed"], true, "{preview}");
+    assert_eq!(preview["from_version"], 19, "{preview}");
+    assert_eq!(preview["to_version"], current_schema_version(), "{preview}");
+    assert_eq!(preview["migration_eligible"], false, "{preview}");
+    assert_eq!(preview["automatic_heal_allowed"], false, "{preview}");
+    assert_eq!(preview["automatic_rebuild_allowed"], false, "{preview}");
+    assert!(preview["plan_token"].is_null(), "{preview}");
+    assert!(preview["migration_plan"].is_null(), "{preview}");
+    assert_eq!(preview["migration_error"], plan_refusal, "{preview}");
+    assert_eq!(
+        preview["planned_action"],
+        format!("refuse migration: {plan_refusal}"),
+        "{preview}"
+    );
 }
 
 fn assert_schema19_preservation_profile(plan: &Value) {
@@ -1636,7 +1701,7 @@ fn schema19_release_default_reads_preserve_upgrade_and_guarded_undo() {
         assert_eq!(plan["from_version"], 19);
         assert_eq!(plan["to_version"], current_schema_version());
         assert_eq!(plan["forecast"]["gate_reporter_columns_added"], true);
-        assert_eq!(plan["forecast"]["dependency_type_key_added"], false);
+        assert!(plan["forecast"].get("dependency_type_key_added").is_none());
         assert_eq!(header_user_version(&db), current_schema_version());
         assert_gate_reporter_migration_defaults(&db);
         let installed = schema19_tracker_files(&beads);
@@ -1949,24 +2014,33 @@ fn schema19_workflows_unreviewed_core_layouts_refuse_without_losing_columns() {
         assert_eq!(header_user_version(&db), 19);
 
         let source = schema19_tracker_files(&beads);
-        for args in [
-            vec!["doctor", "migrate-schema", "plan", "--json"],
-            vec!["doctor", "migrate-schema", "heal", "--dry-run", "--json"],
-        ] {
-            let refused = run_br(&workspace, args, &format!("workflow19_{table}_inspect"));
-            assert!(
-                !refused.status.success(),
-                "{} {}",
-                refused.stdout,
-                refused.stderr
-            );
-            let output: Value = serde_json::from_str(&refused.stdout).expect("structured refusal");
-            assert_eq!(output["error"]["code"], "CONFIG_ERROR");
-            assert_ne!(output.get("heal_needed"), Some(&Value::Bool(false)));
-            assert!(output.get("plan_token").is_none());
-            assert_eq!(schema19_tracker_files(&beads), source);
-            assert_eq!(workflow_schema19_authority(&db), before);
-        }
+        let refused = run_br(
+            &workspace,
+            ["doctor", "migrate-schema", "plan", "--json"],
+            &format!("workflow19_{table}_inspect"),
+        );
+        assert!(
+            !refused.status.success(),
+            "{} {}",
+            refused.stdout,
+            refused.stderr
+        );
+        let output: Value = serde_json::from_str(&refused.stdout).expect("structured refusal");
+        assert_eq!(output["error"]["code"], "CONFIG_ERROR");
+        assert!(output.get("plan_token").is_none());
+        assert_eq!(schema19_tracker_files(&beads), source);
+        assert_eq!(workflow_schema19_authority(&db), before);
+        let preview = run_br(
+            &workspace,
+            ["doctor", "migrate-schema", "heal", "--dry-run", "--json"],
+            &format!("workflow19_{table}_preview"),
+        );
+        assert_schema19_heal_preview_reports_refusal(
+            &preview,
+            output["error"]["message"].as_str().expect("refusal reason"),
+        );
+        assert_eq!(schema19_tracker_files(&beads), source);
+        assert_eq!(workflow_schema19_authority(&db), before);
 
         // Establish the engine's frame-free WAL before testing refused
         // writers; all subsequent durable bytes, including this WAL, must
@@ -2109,23 +2183,25 @@ fn schema19_workflows_duplicate_sequences_refuse_before_migration() {
     );
     let original_rows = workflow_schema19_authority(&db);
     let original_files = schema19_tracker_files(&beads);
-    for args in [
-        vec!["doctor", "migrate-schema", "plan", "--json"],
-        vec!["doctor", "migrate-schema", "heal", "--dry-run", "--json"],
-    ] {
-        let refused = run_br(&workspace, args, "workflow19_duplicate_sequences_preview");
-        assert!(!refused.status.success(), "{}", refused.stdout);
-        let error: Value = serde_json::from_str(&refused.stdout).unwrap();
-        assert_eq!(error["error"]["code"], "CONFIG_ERROR");
-        assert!(
-            error["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("sqlite_sequence")
-        );
-        assert!(error.get("plan_token").is_none());
-        assert_eq!(schema19_tracker_files(&beads), original_files);
-    }
+    let refused = run_br(
+        &workspace,
+        ["doctor", "migrate-schema", "plan", "--json"],
+        "workflow19_duplicate_sequences_plan",
+    );
+    assert!(!refused.status.success(), "{}", refused.stdout);
+    let error: Value = serde_json::from_str(&refused.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "CONFIG_ERROR");
+    let refusal = error["error"]["message"].as_str().unwrap();
+    assert!(refusal.contains("sqlite_sequence"), "{refusal}");
+    assert!(error.get("plan_token").is_none());
+    assert_eq!(schema19_tracker_files(&beads), original_files);
+    let preview = run_br(
+        &workspace,
+        ["doctor", "migrate-schema", "heal", "--dry-run", "--json"],
+        "workflow19_duplicate_sequences_preview",
+    );
+    assert_schema19_heal_preview_reports_refusal(&preview, refusal);
+    assert_eq!(schema19_tracker_files(&beads), original_files);
     let durable_files = workflow_schema19_durable_files(&workspace);
     for args in [
         vec![
@@ -2272,9 +2348,9 @@ fn schema19_workflows_plan_rejects_rowid_drift_and_pending_merge() {
         &["INSERT INTO metadata (key, value) VALUES ('sync_merge_pending_v1', '')"],
     );
     let pending = workflow_schema19_durable_files(&workspace);
+    let mut refusal = None;
     for args in [
         vec!["doctor", "migrate-schema", "plan", "--json"],
-        vec!["doctor", "migrate-schema", "heal", "--dry-run", "--json"],
         vec!["doctor", "migrate-schema", "heal", "--json"],
     ] {
         let refused = run_br(&workspace, args, "workflow19_pending_merge");
@@ -2286,7 +2362,23 @@ fn schema19_workflows_plan_rejects_rowid_drift_and_pending_merge() {
         );
         assert!(format!("{}{}", refused.stdout, refused.stderr).contains("pending"));
         assert_eq!(workflow_schema19_durable_files(&workspace), pending);
+        refusal.get_or_insert_with(|| {
+            serde_json::from_str::<Value>(&refused.stdout).expect("structured refusal")["error"]
+                ["message"]
+                .as_str()
+                .expect("refusal reason")
+                .to_owned()
+        });
     }
+    let preview = run_br(
+        &workspace,
+        ["doctor", "migrate-schema", "heal", "--dry-run", "--json"],
+        "workflow19_pending_merge_preview",
+    );
+    let refusal = refusal.expect("plan refusal");
+    assert!(refusal.contains("pending"), "{refusal}");
+    assert_schema19_heal_preview_reports_refusal(&preview, &refusal);
+    assert_eq!(workflow_schema19_durable_files(&workspace), pending);
 }
 
 #[test]

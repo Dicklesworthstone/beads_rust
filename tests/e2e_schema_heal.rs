@@ -919,15 +919,30 @@ fn reviewed_migration_then_ordinary_import_keeps_preexisting_durable_orphans() {
     );
     assert_eq!(header_user_version(&db), current_version());
     let migrated = raw_database_records(&db);
-    for table in [
-        "events",
-        "comments",
-        "labels",
-        "dependencies",
-        "child_counters",
-    ] {
+    for table in ["events", "labels", "dependencies", "child_counters"] {
         assert_eq!(migrated[table], source[table], "migration changed {table}");
     }
+    // The upgrade appends comments.revision. Historical comments carry no
+    // portable revision, so each original row gains exactly one trailing NULL.
+    let comment_columns = query_copy(&db, "PRAGMA table_info(comments)");
+    assert_eq!(
+        comment_columns
+            .last()
+            .and_then(|column| column[1].as_text()),
+        Some("revision")
+    );
+    let expected_comments = source["comments"]
+        .iter()
+        .map(|row| {
+            let mut row = row.clone();
+            row.push(SqliteValue::Null);
+            row
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        migrated["comments"], expected_comments,
+        "migration changed comments"
+    );
     let backup = walk(&workspace.root.join(".beads/.br_recovery/schema-migrations"))
         .into_iter()
         .find(|path| fs::read(path).is_ok_and(|bytes| bytes == source_bytes))
