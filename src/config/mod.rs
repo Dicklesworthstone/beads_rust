@@ -12983,6 +12983,14 @@ routing:
             }
         }
 
+        // While only one dispatcher is live, tracing-core computes the
+        // interest of a newly reached callsite from the default of the thread
+        // that reaches it. If a concurrent test with no subscriber reaches a
+        // startup callsite first, that callsite stays disabled for this
+        // test's scoped subscriber too, and the milestones go unseen. A second
+        // live dispatcher makes every registration consult all of them.
+        let _consult_every_dispatcher = tracing::Dispatch::new(tracing_subscriber::registry());
+
         for reuse_snapshot in [false, true] {
             let (_temp, mut context) = writable_startup_handoff_fixture();
             if reuse_snapshot {
