@@ -1978,11 +1978,17 @@ enum ReadAfterWriterReprobe {
     Pending(Result<commands::doctor::PendingSyncMergeState>),
 }
 
-/// Wait for the writers of this family (shared holds on its database-family
-/// and JSONL-family authorities, bounded by `lock_timeout`), then reopen the
-/// strict read-only storage and probe JSONL freshness once more while still
-/// holding them, so no writer can be mid-publication during that look.
-/// The holds end before this returns, before any query runs.
+/// Wait out an in-flight JSONL publication (a shared hold on the JSONL-family
+/// authority, bounded by `lock_timeout`), then reopen the strict read-only
+/// storage and probe JSONL freshness once more while still holding it, so no
+/// publication can be half done during that look. The hold ends before this
+/// returns, before any query runs.
+///
+/// The read never waits for the database-family authority: a process can own
+/// that family without publishing anything, and a read must not queue behind
+/// it or hold one authority component while waiting for another (#586). JSONL
+/// that is newer than the database with no publication in flight is refused
+/// at once, as before the wait existed.
 fn reprobe_read_after_in_flight_writer(
     storage_result: &mut Option<config::OpenStorageResult>,
     paths: &config::ConfigPaths,
@@ -1991,50 +1997,48 @@ fn reprobe_read_after_in_flight_writer(
     inspect_pending_merge: bool,
     lock_timeout: Option<u64>,
 ) -> Result<ReadAfterWriterReprobe> {
-    let Some(barrier) = beads_rust::sync::wait_for_in_flight_writers(
-        &paths.db_path,
-        Some(&paths.jsonl_path),
-        lock_timeout,
-    )?
-    else {
-        return Ok(ReadAfterWriterReprobe::Stale);
-    };
-    tracing::debug!(
-        target: "br::startup",
-        database = %paths.db_path.display(),
-        "Read overlapped a JSONL publication; observing the settled family once more"
-    );
     let frozen_startup = storage_result
         .as_ref()
         .map(config::OpenStorageResult::retained_startup_config)
         .ok_or_else(|| BeadsError::SyncConflict {
             message: "Read-only storage disappeared before its post-writer reopen".to_string(),
         })?;
-    drop(storage_result.take());
-    let reopened = storage_result.insert(config::open_storage_with_startup_config(
-        frozen_startup,
-        overrides,
-        false,
-    )?);
-    if inspect_pending_merge {
-        match commands::doctor::inspect_pending_sync_merge_in_storage(&reopened.storage) {
-            Ok(None) => {}
-            Ok(Some(state)) => return Ok(ReadAfterWriterReprobe::Pending(Ok(state))),
-            Err(error) => return Ok(ReadAfterWriterReprobe::Pending(Err(error))),
-        }
-    }
-    let stale = auto_import_probe(
-        &reopened.storage,
-        &paths.beads_dir,
+    let observed = beads_rust::sync::observe_after_in_flight_jsonl_publication(
         &paths.jsonl_path,
-        allow_external_jsonl,
+        lock_timeout,
+        || {
+            tracing::debug!(
+                target: "br::startup",
+                database = %paths.db_path.display(),
+                "Read found JSONL newer than the database; observing it again after any in-flight publication"
+            );
+            drop(storage_result.take());
+            let reopened = storage_result.insert(config::open_storage_with_startup_config(
+                frozen_startup.clone(),
+                overrides,
+                false,
+            )?);
+            if inspect_pending_merge {
+                match commands::doctor::inspect_pending_sync_merge_in_storage(&reopened.storage) {
+                    Ok(None) => {}
+                    Ok(Some(state)) => return Ok(ReadAfterWriterReprobe::Pending(Ok(state))),
+                    Err(error) => return Ok(ReadAfterWriterReprobe::Pending(Err(error))),
+                }
+            }
+            let stale = auto_import_probe(
+                &reopened.storage,
+                &paths.beads_dir,
+                &paths.jsonl_path,
+                allow_external_jsonl,
+            )?;
+            Ok(if stale {
+                ReadAfterWriterReprobe::Stale
+            } else {
+                ReadAfterWriterReprobe::Current
+            })
+        },
     )?;
-    drop(barrier);
-    Ok(if stale {
-        ReadAfterWriterReprobe::Stale
-    } else {
-        ReadAfterWriterReprobe::Current
-    })
+    Ok(observed.unwrap_or(ReadAfterWriterReprobe::Stale))
 }
 
 #[derive(Debug)]

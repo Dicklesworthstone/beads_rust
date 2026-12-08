@@ -1809,9 +1809,144 @@ pub struct InFlightWriterBarrier {
     _holds: Vec<File>,
 }
 
+/// A reader's shared hold on the JSONL-family authority of one issues.jsonl.
+///
+/// Every JSONL publication (automatic and explicit export, import, recovery)
+/// writes issues.jsonl and commits the matching content hash in the database
+/// under the JSONL-family authority, so once this hold is granted no
+/// publication is half done, and none can start until it is dropped.
+/// Unlike [`InFlightWriterBarrier`] it never involves the database-family
+/// authority: a process can own that family for a long time without
+/// publishing anything, and a read must not queue behind it (#586).
+///
+/// While a thread holds this barrier, [`wait_for_in_flight_writers`] on that
+/// thread makes one non-blocking attempt instead of waiting, so the read
+/// never holds one authority component while waiting for another. Drop it
+/// before running the read's query.
+#[derive(Debug)]
+pub struct JsonlPublicationBarrier {
+    _hold: File,
+}
+
+thread_local! {
+    static JSONL_PUBLICATION_BARRIERS_HELD: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
+}
+
+impl Drop for JsonlPublicationBarrier {
+    fn drop(&mut self) {
+        JSONL_PUBLICATION_BARRIERS_HELD.with(|held| held.set(held.get().saturating_sub(1)));
+    }
+}
+
+fn holds_jsonl_publication_barrier() -> bool {
+    JSONL_PUBLICATION_BARRIERS_HELD.with(|held| held.get() > 0)
+}
+
+/// Wait, bounded by `lock_timeout_ms`, for a shared hold on the existing
+/// JSONL-family authority of `jsonl_path`, and only that authority.
+///
+/// Returns `Ok(None)` when the authority file does not exist or cannot be
+/// opened read-only: nothing has ever published there under it, so there is
+/// no publication to wait out and the caller keeps its original verdict.
+///
+/// # Errors
+/// [`BeadsError::WriteLockTimeout`] when a publication outlives the timeout,
+/// [`BeadsError::ShuttingDown`] on cooperative shutdown, or the OS error of a
+/// shared lock attempt.
+pub fn wait_for_in_flight_jsonl_publication(
+    jsonl_path: &Path,
+    lock_timeout_ms: Option<u64>,
+) -> Result<Option<JsonlPublicationBarrier>> {
+    let authority = jsonl_write_authority_path(jsonl_path)
+        .ok()
+        .map(|path| (path, "JSONL-family write lock", "jsonl-authority"));
+    let mut holds = wait_for_shared_authority_holds(
+        authority,
+        lock_timeout_ms.unwrap_or(DEFAULT_WRITE_LOCK_TIMEOUT_MS),
+    )?;
+    Ok(holds.pop().map(|hold| {
+        JSONL_PUBLICATION_BARRIERS_HELD.with(|held| held.set(held.get().saturating_add(1)));
+        JsonlPublicationBarrier { _hold: hold }
+    }))
+}
+
+/// Whether `error` is the refusal of a non-blocking database-family attempt
+/// made under a [`JsonlPublicationBarrier`]: a writer still owns the family,
+/// so the caller should drop its barrier and observe again.
+#[must_use]
+pub fn is_database_family_busy_under_publication_barrier(error: &BeadsError) -> bool {
+    match error {
+        BeadsError::WriteLockTimeout {
+            role, timeout_ms, ..
+        } => *timeout_ms == 0 && role == "database-family write lock",
+        BeadsError::WithContext { source, .. } => source
+            .downcast_ref::<BeadsError>()
+            .is_some_and(is_database_family_busy_under_publication_barrier),
+        _ => false,
+    }
+}
+
+/// Run `observe` under a [`JsonlPublicationBarrier`] and return its result,
+/// all bounded by `lock_timeout_ms`.
+///
+/// `observe` may open a read snapshot. If a database writer disturbs that
+/// capture, the snapshot path cannot wait for the writer under the barrier
+/// (see [`wait_for_in_flight_writers`]); the barrier is then dropped, so a
+/// writer queued for the JSONL authority can finish, and the observation is
+/// repeated while time remains. Returns `Ok(None)` when there is no
+/// JSONL-family authority to wait on.
+///
+/// # Errors
+/// The errors of [`wait_for_in_flight_jsonl_publication`], the last refusal
+/// when the database family stays busy past the timeout, or any other error
+/// of `observe`.
+pub fn observe_after_in_flight_jsonl_publication<T>(
+    jsonl_path: &Path,
+    lock_timeout_ms: Option<u64>,
+    mut observe: impl FnMut() -> Result<T>,
+) -> Result<Option<T>> {
+    let timeout_ms = lock_timeout_ms.unwrap_or(DEFAULT_WRITE_LOCK_TIMEOUT_MS);
+    let timeout = Duration::from_millis(timeout_ms);
+    let started = Instant::now();
+    loop {
+        let remaining_ms = u64::try_from(timeout.saturating_sub(started.elapsed()).as_millis())
+            .unwrap_or(u64::MAX);
+        let Some(barrier) = wait_for_in_flight_jsonl_publication(jsonl_path, Some(remaining_ms))?
+        else {
+            return Ok(None);
+        };
+        let observed = observe();
+        drop(barrier);
+        match observed {
+            Err(error)
+                if is_database_family_busy_under_publication_barrier(&error)
+                    && started.elapsed() < timeout =>
+            {
+                if crate::shutdown::is_requested() {
+                    return Err(BeadsError::ShuttingDown);
+                }
+                thread::sleep(
+                    timeout
+                        .saturating_sub(started.elapsed())
+                        .min(WRITE_LOCK_POLL_INTERVAL),
+                );
+            }
+            observed => return observed.map(Some),
+        }
+    }
+}
+
 /// Wait, bounded by `lock_timeout_ms`, for shared holds on the existing
-/// database-family authority of `database_path` and then (when given) the
+/// database-family authority of `database_path` and (when given) the
 /// JSONL-family authority of `jsonl_path`, in the order writers take them.
+/// The holds are taken together: while any of them is unavailable the
+/// reader holds none, so it never keeps one authority component while
+/// waiting for another (#586).
+///
+/// On a thread that holds a [`JsonlPublicationBarrier`] this makes one
+/// non-blocking attempt instead of waiting: a writer owning the database
+/// family may itself be queued for that JSONL authority.
 ///
 /// Returns `Ok(None)` when neither authority file exists or can be opened
 /// read-only: no writer that takes them has run there, so there is nothing
@@ -1819,16 +1954,19 @@ pub struct InFlightWriterBarrier {
 ///
 /// # Errors
 /// [`BeadsError::WriteLockTimeout`] when a writer keeps its authority past the
-/// timeout, [`BeadsError::ShuttingDown`] on cooperative shutdown, or the OS
-/// error of a shared lock attempt.
+/// timeout (with `timeout_ms` 0 for the non-blocking attempt),
+/// [`BeadsError::ShuttingDown`] on cooperative shutdown, or the OS error of a
+/// shared lock attempt.
 pub fn wait_for_in_flight_writers(
     database_path: &Path,
     jsonl_path: Option<&Path>,
     lock_timeout_ms: Option<u64>,
 ) -> Result<Option<InFlightWriterBarrier>> {
-    let timeout_ms = lock_timeout_ms.unwrap_or(DEFAULT_WRITE_LOCK_TIMEOUT_MS);
-    let timeout = Duration::from_millis(timeout_ms);
-    let started = Instant::now();
+    let timeout_ms = if holds_jsonl_publication_barrier() {
+        0
+    } else {
+        lock_timeout_ms.unwrap_or(DEFAULT_WRITE_LOCK_TIMEOUT_MS)
+    };
     let authorities = [
         database_write_authority_path(database_path)
             .ok()
@@ -1837,42 +1975,67 @@ pub fn wait_for_in_flight_writers(
             .and_then(|path| jsonl_write_authority_path(path).ok())
             .map(|path| (path, "JSONL-family write lock", "jsonl-authority")),
     ];
-    let mut holds = Vec::with_capacity(authorities.len());
-    for (lock_path, role, descriptor) in authorities.into_iter().flatten() {
-        let Some(file) = open_existing_authority_for_shared_hold(&lock_path) else {
-            continue;
-        };
-        loop {
-            if crate::shutdown::is_requested() {
-                return Err(BeadsError::ShuttingDown);
-            }
+    let holds = wait_for_shared_authority_holds(authorities.into_iter().flatten(), timeout_ms)?;
+    Ok((!holds.is_empty()).then_some(InFlightWriterBarrier { _holds: holds }))
+}
+
+/// Take shared holds on every existing authority file of `authorities`
+/// together, polling until all are free or `timeout_ms` passes. Between
+/// polls nothing is held. Files that do not exist are skipped.
+fn wait_for_shared_authority_holds(
+    authorities: impl IntoIterator<Item = (PathBuf, &'static str, &'static str)>,
+    timeout_ms: u64,
+) -> Result<Vec<File>> {
+    let timeout = Duration::from_millis(timeout_ms);
+    let started = Instant::now();
+    let opened = authorities
+        .into_iter()
+        .filter_map(|(lock_path, role, descriptor)| {
+            open_existing_authority_for_shared_hold(&lock_path)
+                .map(|file| (file, lock_path, role, descriptor))
+        })
+        .collect::<Vec<_>>();
+    loop {
+        if crate::shutdown::is_requested() {
+            return Err(BeadsError::ShuttingDown);
+        }
+        let mut granted = 0;
+        let mut blocked = None;
+        for (file, lock_path, role, descriptor) in &opened {
             match file.try_lock_shared() {
-                Ok(()) => break,
-                Err(TryLockError::WouldBlock) => {}
+                Ok(()) => granted += 1,
+                Err(TryLockError::WouldBlock) => {
+                    blocked = Some((lock_path, *role, *descriptor));
+                    break;
+                }
                 Err(TryLockError::Error(error)) => {
                     return Err(BeadsError::Config(format!(
                         "Failed to wait for the in-flight writer's {role} at {}: {error}",
-                        additive_path_descriptor(&lock_path, descriptor)
+                        additive_path_descriptor(lock_path, descriptor)
                     )));
                 }
             }
-            if started.elapsed() >= timeout {
-                return Err(write_lock_timeout_error(
-                    &additive_path_descriptor(&lock_path, descriptor),
-                    role,
-                    timeout_ms,
-                    LockRetrySafety::BeforeMutation,
-                ));
-            }
-            thread::sleep(
-                timeout
-                    .saturating_sub(started.elapsed())
-                    .min(WRITE_LOCK_POLL_INTERVAL),
-            );
         }
-        holds.push(file);
+        let Some((lock_path, role, descriptor)) = blocked else {
+            return Ok(opened.into_iter().map(|(file, ..)| file).collect());
+        };
+        for (file, ..) in opened.iter().take(granted) {
+            file.unlock()?;
+        }
+        if started.elapsed() >= timeout {
+            return Err(write_lock_timeout_error(
+                &additive_path_descriptor(lock_path, descriptor),
+                role,
+                timeout_ms,
+                LockRetrySafety::BeforeMutation,
+            ));
+        }
+        thread::sleep(
+            timeout
+                .saturating_sub(started.elapsed())
+                .min(WRITE_LOCK_POLL_INTERVAL),
+        );
     }
-    Ok((!holds.is_empty()).then_some(InFlightWriterBarrier { _holds: holds }))
 }
 
 /// Open an authority sidecar for a shared hold without creating it or
@@ -22038,6 +22201,126 @@ mod tests {
         drop(barrier);
         drop(blocking_jsonl_family_write_lock_with_timeout(&jsonl_path, Some(100)).unwrap());
         assert_eq!(listing(), with_sidecar);
+    }
+
+    /// #586: a read that waits out a JSONL publication must not queue behind
+    /// an owner of the database family, must never hold one authority
+    /// component while waiting for another, and creates no file.
+    #[test]
+    fn jsonl_publication_barrier_never_queues_behind_or_nests_inside_database_authority() {
+        let temp_dir = TempDir::new().unwrap();
+        let beads_dir = temp_dir.path().join(".beads");
+        fs::create_dir_all(&beads_dir).unwrap();
+        let db_path = beads_dir.join("beads.db");
+        let jsonl_path = beads_dir.join("issues.jsonl");
+        fs::write(&db_path, b"").unwrap();
+        fs::write(&jsonl_path, b"").unwrap();
+
+        // Nothing has published here: nothing to wait out, nothing created.
+        assert!(
+            wait_for_in_flight_jsonl_publication(&jsonl_path, Some(50))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!holds_jsonl_publication_barrier());
+        drop(blocking_jsonl_family_write_lock_with_timeout(&jsonl_path, Some(100)).unwrap());
+
+        // An independent owner keeps the database family for the whole check.
+        let owner =
+            blocking_database_family_write_lock_with_timeout(&beads_dir, &db_path, Some(1_000))
+                .unwrap();
+        let listing = || {
+            let mut names = fs::read_dir(&beads_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let before = listing();
+
+        // The publication barrier is granted at once despite that owner.
+        let started = Instant::now();
+        let barrier = wait_for_in_flight_jsonl_publication(&jsonl_path, Some(5_000))
+            .unwrap()
+            .expect("the JSONL authority exists");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(holds_jsonl_publication_barrier());
+
+        // Under it, the snapshot path's wait for the database family is one
+        // non-blocking attempt, not a 5 s wait while holding the barrier.
+        let started = Instant::now();
+        let error = wait_for_in_flight_writers(&db_path, None, Some(5_000))
+            .expect_err("the owner still holds the database family");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            is_database_family_busy_under_publication_barrier(&error),
+            "{error:?}"
+        );
+        assert!(is_database_family_busy_under_publication_barrier(
+            &BeadsError::WithContext {
+                context: "reopen".to_string(),
+                source: Box::new(error),
+            }
+        ));
+        drop(barrier);
+        assert!(!holds_jsonl_publication_barrier());
+
+        // A busy database family makes the observation repeat until its
+        // budget ends, then the last refusal is reported; the closure ran
+        // under the barrier every time.
+        let mut attempts = 0;
+        let started = Instant::now();
+        let error = observe_after_in_flight_jsonl_publication(&jsonl_path, Some(300), || {
+            attempts += 1;
+            assert!(holds_jsonl_publication_barrier());
+            wait_for_in_flight_writers(&db_path, None, Some(5_000)).map(drop)
+        })
+        .expect_err("the owner never lets go");
+        assert!(is_database_family_busy_under_publication_barrier(&error));
+        assert!(attempts > 1, "{attempts}");
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(!holds_jsonl_publication_barrier());
+        drop(owner);
+        assert!(
+            observe_after_in_flight_jsonl_publication(&jsonl_path, Some(300), || {
+                Ok(wait_for_in_flight_writers(&db_path, None, Some(5_000))?.is_some())
+            })
+            .unwrap()
+            .unwrap()
+        );
+
+        // The combined barrier holds nothing while it waits: with a JSONL
+        // writer in flight, another process can still take the database
+        // family exclusively while the reader is waiting.
+        let jsonl_writer =
+            blocking_jsonl_family_write_lock_with_timeout(&jsonl_path, Some(100)).unwrap();
+        thread::scope(|scope| {
+            let reader = scope
+                .spawn(|| wait_for_in_flight_writers(&db_path, Some(&jsonl_path), Some(1_500)));
+            thread::sleep(Duration::from_millis(100));
+            let next_owner =
+                blocking_database_family_write_lock_with_timeout(&beads_dir, &db_path, Some(500))
+                    .expect("a waiting reader must not hold the database family");
+            assert!(!reader.is_finished());
+            drop(next_owner);
+            drop(jsonl_writer);
+            assert!(reader.join().unwrap().unwrap().is_some());
+        });
+        assert_eq!(listing(), before);
     }
 
     #[test]

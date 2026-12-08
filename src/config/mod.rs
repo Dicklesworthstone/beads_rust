@@ -6782,6 +6782,7 @@ fn load_config_from_startup_layers(
 }
 
 /// Internal structure to hold startup config and paths without redundant IO.
+#[derive(Clone)]
 pub struct StartupConfig {
     pub paths: ConfigPaths,
     pub layers: Vec<ConfigLayer>,
