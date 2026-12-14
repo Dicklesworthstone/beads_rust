@@ -2286,3 +2286,99 @@ mod reclaim {
         assert_handoff_audit(&fixture, "NewAgent");
     }
 }
+
+/// GitHub #635: `br coordination status` must not report blocked or
+/// future-deferred assigned issues as reclaimable claims.
+#[test]
+fn coordination_status_excludes_blocked_and_future_deferred_assigned_issues() {
+    let _log = common::test_log(
+        "coordination_status_excludes_blocked_and_future_deferred_assigned_issues",
+    );
+    let workspace = BrWorkspace::new();
+    let init = run_br(&workspace, ["init"], "init");
+    assert!(init.status.success(), "init failed: {}", init.stderr);
+
+    let future_deferred = json!({
+        "id": "br-deferred-open",
+        "title": "Parked until future date",
+        "status": "open",
+        "priority": 2,
+        "issue_type": "task",
+        "assignee": "alice",
+        "defer_until": "2999-01-01T00:00:00Z",
+        "created_at": "2020-01-01T00:00:00Z",
+        "updated_at": "2020-01-01T00:00:00Z",
+    });
+    let blocked_assigned = json!({
+        "id": "br-blocked-assigned",
+        "title": "Waiting on upstream blocker",
+        "status": "blocked",
+        "priority": 2,
+        "issue_type": "task",
+        "assignee": "bob",
+        "created_at": "2020-01-01T00:00:00Z",
+        "updated_at": "2020-01-01T00:00:00Z",
+    });
+    let active_claim = json!({
+        "id": "br-active-claim",
+        "title": "Actively claimed work",
+        "status": "in_progress",
+        "priority": 2,
+        "issue_type": "task",
+        "assignee": "carol",
+        "created_at": "2020-01-01T00:00:00Z",
+        "updated_at": "2020-01-01T00:00:00Z",
+    });
+    let past_deferred = json!({
+        "id": "br-elapsed-defer",
+        "title": "Deferral already elapsed",
+        "status": "open",
+        "priority": 2,
+        "issue_type": "task",
+        "assignee": "dave",
+        "defer_until": "2020-01-02T00:00:00Z",
+        "created_at": "2020-01-01T00:00:00Z",
+        "updated_at": "2020-01-01T00:00:00Z",
+    });
+    fs::write(
+        workspace.root.join(".beads/issues.jsonl"),
+        format!("{future_deferred}\n{blocked_assigned}\n{active_claim}\n{past_deferred}\n"),
+    )
+    .expect("write issues.jsonl");
+
+    let import = run_br(
+        &workspace,
+        ["sync", "--import-only", "--force"],
+        "import_seed",
+    );
+    assert!(import.status.success(), "import failed: {}", import.stderr);
+
+    let reservations_path = write_empty_reservations(&workspace);
+    let status = run_br(
+        &workspace,
+        [
+            "coordination",
+            "status",
+            "--reservations",
+            &reservations_path,
+            "--json",
+        ],
+        "coordination_status_635",
+    );
+    assert!(status.status.success(), "status failed: {}", status.stderr);
+
+    let payload: Value =
+        serde_json::from_str(&extract_json_payload(&status.stdout)).expect("parse status json");
+    let mut ids: Vec<&str> = payload["claims"]
+        .as_array()
+        .expect("claims array")
+        .iter()
+        .filter_map(|row| row["issue"]["id"].as_str())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec!["br-active-claim", "br-elapsed-defer"],
+        "future-deferred and blocked assigned issues must not appear as reclaimable claims: {payload}"
+    );
+}

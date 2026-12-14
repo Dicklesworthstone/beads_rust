@@ -97,8 +97,9 @@ pub fn execute_reclaim_with_storage(
             Some(issue.updated_at),
         ));
     }
-    SqliteStorage::validate_claim_target(&issue, Utc::now())?;
-    if !is_coordination_claim(&issue) {
+    let now = Utc::now();
+    SqliteStorage::validate_claim_target(&issue, now)?;
+    if !is_coordination_claim(&issue, now) {
         return Err(BeadsError::validation(
             "reclaim",
             "issue is not a live assigned claim",
@@ -327,7 +328,7 @@ fn build_coordination_status_output(
     let issues: Vec<Issue> = storage
         .list_issues(&filters)?
         .into_iter()
-        .filter(is_coordination_claim)
+        .filter(|issue| is_coordination_claim(issue, generated_at))
         .collect();
     let issue_ids = issues
         .iter()
@@ -700,9 +701,14 @@ fn latest_comments(comments: &[Comment], limit: usize) -> Vec<CoordinationCommen
         .collect()
 }
 
-/// Whether an issue is a claim to classify: in progress, or assigned while
-/// in any other non-terminal, non-deferred status (GitHub #519).
-fn is_coordination_claim(issue: &Issue) -> bool {
+/// Whether an issue is a live claim to classify: not deferred to a future date,
+/// and either in progress or assigned in a live non-blocked status (GitHub #519, #635).
+fn is_coordination_claim(issue: &Issue, now: DateTime<Utc>) -> bool {
+    // Future-deferred issues are parked and rejected by `validate_claim_target`,
+    // so coordination status must never classify them as reclaimable claims.
+    if issue.defer_until.is_some_and(|until| until > now) {
+        return false;
+    }
     if issue.status == Status::InProgress {
         return true;
     }
@@ -713,7 +719,11 @@ fn is_coordination_claim(issue: &Issue) -> bool {
     assigned
         && !matches!(
             issue.status,
-            Status::Closed | Status::Tombstone | Status::Deferred | Status::Pinned
+            Status::Closed
+                | Status::Tombstone
+                | Status::Deferred
+                | Status::Pinned
+                | Status::Blocked
         )
 }
 
@@ -887,8 +897,8 @@ fn text_match_reasons(provenance: &ReservationEvidenceProvenance) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClaimRowContext, SnapshotContext, build_claim_row, latest_comments, owner_kind_from_arg,
-        parse_snapshot_value,
+        ClaimRowContext, SnapshotContext, build_claim_row, is_coordination_claim, latest_comments,
+        owner_kind_from_arg, parse_snapshot_value,
     };
     use crate::cli::CoordinationOwnerKindArg;
     use crate::coordination::{
@@ -1040,5 +1050,49 @@ mod tests {
         );
 
         assert!(result.is_err(), "missing timestamp fields must be invalid");
+    }
+
+    #[test]
+    fn coordination_claim_excludes_blocked_and_future_deferred_issues() {
+        let reference_time = now();
+
+        let mut blocked_assigned = issue(reference_time - Duration::hours(2), Some("alice"));
+        blocked_assigned.status = Status::Blocked;
+        assert!(
+            !is_coordination_claim(&blocked_assigned, reference_time),
+            "blocked issues must not be classified as reclaimable claims"
+        );
+
+        let mut open_future_deferred = issue(reference_time - Duration::hours(2), Some("alice"));
+        open_future_deferred.status = Status::Open;
+        open_future_deferred.defer_until = Some(reference_time + Duration::days(30));
+        assert!(
+            !is_coordination_claim(&open_future_deferred, reference_time),
+            "open issues with future defer_until must not be classified as claims"
+        );
+
+        let mut in_progress_future_deferred =
+            issue(reference_time - Duration::hours(2), Some("alice"));
+        in_progress_future_deferred.status = Status::InProgress;
+        in_progress_future_deferred.defer_until = Some(reference_time + Duration::hours(4));
+        assert!(
+            !is_coordination_claim(&in_progress_future_deferred, reference_time),
+            "future-deferred in_progress issues cannot be reclaimed and must be excluded"
+        );
+
+        let mut open_past_deferred = issue(reference_time - Duration::hours(2), Some("alice"));
+        open_past_deferred.status = Status::Open;
+        open_past_deferred.defer_until = Some(reference_time - Duration::hours(1));
+        assert!(
+            is_coordination_claim(&open_past_deferred, reference_time),
+            "assigned issues whose defer_until has elapsed are live claims again"
+        );
+
+        let mut rework_assigned = issue(reference_time - Duration::hours(2), Some("alice"));
+        rework_assigned.status = Status::Custom("rework".to_string());
+        assert!(
+            is_coordination_claim(&rework_assigned, reference_time),
+            "assigned ready-group statuses remain visible as claims (#519)"
+        );
     }
 }
