@@ -40,7 +40,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[path = "dependency_repair.rs"]
 mod dependency_repair;
@@ -80,6 +80,7 @@ const WAL_CHECKPOINT_INTERVAL: u32 = 50;
 /// backoff) remains the single bounded retry policy. Cross-process mutations
 /// are serialized by the workspace `.write.lock` before reaching SQLite.
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 0;
+const WRITE_RETRY_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SQLITE_VAR_LIMIT: usize = 900;
 const REDUNDANT_LABEL_COVERAGE_MIN_CANDIDATES: usize = 8_192;
 
@@ -2425,7 +2426,38 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub(super) fn with_connection_write_transaction<F, R>(&self, mut f: F) -> Result<R>
+    fn sleep_for_write_retry_with_cancellation(
+        backoff_ms: u64,
+        should_cancel: impl Fn() -> bool,
+    ) -> Result<()> {
+        if should_cancel() {
+            return Err(BeadsError::ShuttingDown);
+        }
+        let deadline = Instant::now() + Duration::from_millis(backoff_ms);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(remaining.min(WRITE_RETRY_SHUTDOWN_POLL_INTERVAL));
+            if should_cancel() {
+                return Err(BeadsError::ShuttingDown);
+            }
+        }
+    }
+
+    pub(super) fn with_connection_write_transaction<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnMut(&Connection) -> Result<R>,
+    {
+        self.with_connection_write_transaction_with_cancellation(f, crate::shutdown::is_requested)
+    }
+
+    fn with_connection_write_transaction_with_cancellation<F, R>(
+        &self,
+        mut f: F,
+        should_cancel: impl Fn() -> bool,
+    ) -> Result<R>
     where
         F: FnMut(&Connection) -> Result<R>,
     {
@@ -2444,7 +2476,7 @@ impl SqliteStorage {
                 Err(e) if e.is_transient() && attempt < MAX_RETRIES - 1 => {
                     last_error = Some(e.into());
                     let backoff = Self::jittered_backoff(base_backoff_ms, attempt);
-                    std::thread::sleep(Duration::from_millis(backoff));
+                    Self::sleep_for_write_retry_with_cancellation(backoff, &should_cancel)?;
                     continue;
                 }
                 Err(e) => return Err(e.into()),
@@ -2483,7 +2515,7 @@ impl SqliteStorage {
                             }
                             last_error = Some(commit_error);
                             let backoff = Self::jittered_backoff(base_backoff_ms, attempt);
-                            std::thread::sleep(Duration::from_millis(backoff));
+                            Self::sleep_for_write_retry_with_cancellation(backoff, &should_cancel)?;
                         }
                         Err(e) => {
                             return Err(Self::rollback_transaction_error(
@@ -2506,7 +2538,7 @@ impl SqliteStorage {
                     if e.is_transient() && attempt < MAX_RETRIES - 1 {
                         last_error = Some(e);
                         let backoff = Self::jittered_backoff(base_backoff_ms, attempt);
-                        std::thread::sleep(Duration::from_millis(backoff));
+                        Self::sleep_for_write_retry_with_cancellation(backoff, &should_cancel)?;
                     } else {
                         return Err(e);
                     }
@@ -2903,11 +2935,12 @@ impl SqliteStorage {
             .map_err(|error| explain_engine_open_error(path, &absent_namespace_sidecars, error))?;
 
         // Keep SQLite's busy handler aligned with the caller's requested
-        // bound. The `.write.lock` serializes normal mutating processes, while
-        // `with_write_transaction` provides the bounded database-level retry.
-        if let Some(timeout_ms) = lock_timeout_ms {
-            conn.execute(&format!("PRAGMA busy_timeout={timeout_ms}"))?;
-        }
+        // bound (defaulting to `DEFAULT_BUSY_TIMEOUT_MS` = 0 when unspecified
+        // so `with_write_transaction` provides the sole bounded, signal-aware
+        // retry loop rather than hanging inside SQLite's internal handler;
+        // GitHub #644).
+        let timeout_ms = lock_timeout_ms.unwrap_or(DEFAULT_BUSY_TIMEOUT_MS);
+        conn.execute(&format!("PRAGMA busy_timeout={timeout_ms}"))?;
 
         // Older fleets retain the shipped auto-migration contract (pre-v13
         // databases have no reviewed migration pair). Schema 19 and 20 require
@@ -3352,9 +3385,8 @@ impl SqliteStorage {
         }
         let opener_lease = Some(crate::sync::DatabaseOpenerLease::register(path)?);
         let conn = open_engine_connection_explained(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        if let Some(timeout_ms) = lock_timeout_ms {
-            conn.execute(&format!("PRAGMA busy_timeout={timeout_ms}"))?;
-        }
+        let timeout_ms = lock_timeout_ms.unwrap_or(DEFAULT_BUSY_TIMEOUT_MS);
+        conn.execute(&format!("PRAGMA busy_timeout={timeout_ms}"))?;
         let header_version = checked_database_header_user_version(path)?;
         if connection_user_version(&conn).or(header_version) != Some(current_schema_version)
             || !runtime_schema_compatible(&conn)
@@ -4047,7 +4079,18 @@ impl SqliteStorage {
     ///
     /// Returns an error if any step fails (e.g. database error, logic error).
     /// The transaction is rolled back on error.
-    pub(crate) fn with_write_transaction<F, R>(&mut self, mut f: F) -> Result<R>
+    pub(crate) fn with_write_transaction<F, R>(&mut self, f: F) -> Result<R>
+    where
+        F: FnMut(&mut Self) -> Result<R>,
+    {
+        self.with_write_transaction_with_cancellation(f, crate::shutdown::is_requested)
+    }
+
+    fn with_write_transaction_with_cancellation<F, R>(
+        &mut self,
+        mut f: F,
+        should_cancel: impl Fn() -> bool,
+    ) -> Result<R>
     where
         F: FnMut(&mut Self) -> Result<R>,
     {
@@ -4068,7 +4111,7 @@ impl SqliteStorage {
                 Err(e) if e.is_transient() && attempt < MAX_RETRIES - 1 => {
                     last_error = Some(e.into());
                     let backoff = Self::jittered_backoff(base_backoff_ms, attempt);
-                    std::thread::sleep(Duration::from_millis(backoff));
+                    Self::sleep_for_write_retry_with_cancellation(backoff, &should_cancel)?;
                     continue;
                 }
                 Err(e) => return Err(e.into()),
@@ -4114,7 +4157,7 @@ impl SqliteStorage {
                             }
                             last_error = Some(commit_error);
                             let backoff = Self::jittered_backoff(base_backoff_ms, attempt);
-                            std::thread::sleep(Duration::from_millis(backoff));
+                            Self::sleep_for_write_retry_with_cancellation(backoff, &should_cancel)?;
                             // retry
                         }
                         Err(e) => {
@@ -4138,7 +4181,7 @@ impl SqliteStorage {
                     if e.is_transient() && attempt < MAX_RETRIES - 1 {
                         last_error = Some(e);
                         let backoff = Self::jittered_backoff(base_backoff_ms, attempt);
-                        std::thread::sleep(Duration::from_millis(backoff));
+                        Self::sleep_for_write_retry_with_cancellation(backoff, &should_cancel)?;
                         // retry
                     } else {
                         return Err(e);
@@ -41927,6 +41970,35 @@ required_fields:
     }
 
     #[test]
+    fn test_open_with_none_timeout_sets_default_busy_timeout_zero() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("none_busy_timeout.db");
+        let _ = SqliteStorage::open(&db_path).unwrap();
+
+        let opened = SqliteStorage::open_with_timeout(&db_path, None).unwrap();
+        let rows = opened.conn.query("PRAGMA busy_timeout").unwrap();
+        assert_eq!(
+            rows.first()
+                .and_then(|row| row.get(0))
+                .and_then(SqliteValue::as_integer),
+            Some(0),
+            "open_with_timeout(_, None) must explicitly apply DEFAULT_BUSY_TIMEOUT_MS (0) (#644)"
+        );
+
+        let opened_current = SqliteStorage::open_current_for_reconcile(&db_path, None)
+            .unwrap()
+            .expect("current DB should open for reconcile");
+        let rows = opened_current.conn.query("PRAGMA busy_timeout").unwrap();
+        assert_eq!(
+            rows.first()
+                .and_then(|row| row.get(0))
+                .and_then(SqliteValue::as_integer),
+            Some(0),
+            "open_current_for_reconcile(_, None) must explicitly apply DEFAULT_BUSY_TIMEOUT_MS (0) (#644)"
+        );
+    }
+
+    #[test]
     fn test_open_current_read_only_skips_metadata_default_seeding() {
         let temp = TempDir::new().unwrap();
         let db_path = temp.path().join("readonly_current.db");
@@ -48015,6 +48087,40 @@ required_fields:
             err_msg.contains("original transaction body failure"),
             "original body error must remain in the composed error: {err_msg}"
         );
+    }
+
+    #[test]
+    fn write_transaction_honors_cooperative_shutdown_under_lock_contention() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("busy_shutdown.db");
+        let mut storage = SqliteStorage::open_with_timeout(&db_path, None).unwrap();
+
+        let holder = Connection::open(db_path.to_string_lossy().into_owned()).unwrap();
+        holder.execute("BEGIN IMMEDIATE").unwrap();
+
+        let started = Instant::now();
+        let err = storage
+            .with_write_transaction_with_cancellation(|_| Ok(()), || true)
+            .expect_err("canceled write transaction under lock contention must abort");
+        assert!(
+            matches!(err, BeadsError::ShuttingDown),
+            "expected ShuttingDown, got: {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancellation must abort promptly instead of completing the ~12.7s retry schedule: {:?}",
+            started.elapsed()
+        );
+
+        let shared_err = storage
+            .with_connection_write_transaction_with_cancellation(|_| Ok(()), || true)
+            .expect_err("canceled shared write transaction under lock contention must abort");
+        assert!(
+            matches!(shared_err, BeadsError::ShuttingDown),
+            "expected ShuttingDown from shared variant, got: {shared_err:?}"
+        );
+
+        holder.execute("ROLLBACK").unwrap();
     }
 
     #[test]
