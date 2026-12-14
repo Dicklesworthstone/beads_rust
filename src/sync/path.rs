@@ -347,6 +347,81 @@ pub(crate) fn authority_path_within(candidate: &Path, ancestor: &Path) -> bool {
         || comparable_authority_path(candidate).starts_with(comparable_authority_path(ancestor))
 }
 
+/// Canonicalize the `.beads` workspace prefix of an internal JSONL path
+/// without dereferencing the leaf or any component below `.beads` (GitHub #639).
+///
+/// When a workspace is reached through a symlinked ancestor directory (such as
+/// `$root/alias -> $root/canonical` with `BEADS_DIR=$root/alias/.beads` and
+/// `BEADS_JSONL=$root/alias/.beads/issues.jsonl`), `discover_beads_dir`
+/// canonicalizes `beads_dir` to `$root/canonical/.beads`. Keeping the alias
+/// prefix on `jsonl_path` caused both the internal containment check and
+/// `pin_jsonl_target`'s `O_NOFOLLOW` parent traversal to reject the workspace's
+/// own JSONL as external or symlinked.
+///
+/// Safety invariants preserved:
+/// - Paths touching `.git` or containing `..` traversal components are returned
+///   unchanged so downstream security guards reject them verbatim.
+/// - Only a parent prefix that canonicalizes to `canonical_beads` is rewritten
+///   to `canonical_beads`; every component below `.beads` and the leaf filename
+///   remain lexical and uncanonicalized so symlinked leaves and internal
+///   symlink escapes continue to be rejected.
+/// - Paths outside `.beads` are returned unchanged.
+pub(crate) fn canonicalize_internal_jsonl_parent(beads_dir: &Path, jsonl_path: &Path) -> PathBuf {
+    if !validate_no_git_path(jsonl_path).is_allowed()
+        || jsonl_path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return jsonl_path.to_path_buf();
+    }
+
+    if path_within(jsonl_path, beads_dir) {
+        return jsonl_path.to_path_buf();
+    }
+
+    let Ok(canonical_beads) = dunce::canonicalize(beads_dir) else {
+        return jsonl_path.to_path_buf();
+    };
+    if path_within(jsonl_path, &canonical_beads) {
+        return jsonl_path.to_path_buf();
+    }
+
+    let absolute = if jsonl_path.is_absolute() {
+        jsonl_path.to_path_buf()
+    } else {
+        let Ok(cwd) = std::env::current_dir() else {
+            return jsonl_path.to_path_buf();
+        };
+        cwd.join(jsonl_path)
+    };
+    let Some(parent) = absolute.parent() else {
+        return jsonl_path.to_path_buf();
+    };
+    let Some(file_name) = absolute.file_name() else {
+        return jsonl_path.to_path_buf();
+    };
+
+    let mut prefix = PathBuf::new();
+    for component in parent.components() {
+        prefix.push(component.as_os_str());
+        if let Ok(canonical_prefix) = dunce::canonicalize(&prefix)
+            && canonical_prefix == canonical_beads
+        {
+            let remainder = parent
+                .strip_prefix(&prefix)
+                .unwrap_or_else(|_| Path::new(""));
+            let mut rewritten = canonical_beads;
+            if !remainder.as_os_str().is_empty() {
+                rewritten.push(remainder);
+            }
+            rewritten.push(file_name);
+            return rewritten;
+        }
+    }
+
+    jsonl_path.to_path_buf()
+}
+
 fn symlink_escape_for_existing_ancestor(
     path: &Path,
     beads_dir: &Path,
@@ -5677,6 +5752,55 @@ mod tests {
             write_path.starts_with(&beads_dir),
             "a write snapshot must stay beside its source: {}",
             write_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_internal_jsonl_parent_rewrites_workspace_alias_without_dereferencing_members() {
+        use std::os::unix::fs::symlink;
+
+        let temp = canonical_temp_dir();
+        let canonical_ws = temp.path().join("canonical");
+        let canonical_beads = canonical_ws.join(".beads");
+        let alias_ws = temp.path().join("alias");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&canonical_beads).expect("create .beads");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        symlink(&canonical_ws, &alias_ws).expect("create workspace alias");
+
+        let alias_jsonl = alias_ws.join(".beads").join("issues.jsonl");
+        assert_eq!(
+            canonicalize_internal_jsonl_parent(&canonical_beads, &alias_jsonl),
+            canonical_beads.join("issues.jsonl"),
+            "symlinked workspace ancestor must canonicalize to the canonical .beads parent"
+        );
+
+        let outside_file = outside.join("evil.jsonl");
+        std::fs::write(&outside_file, "{}\n").expect("write outside file");
+        let leaf_symlink = canonical_beads.join("linked.jsonl");
+        symlink(&outside_file, &leaf_symlink).expect("create leaf symlink");
+        let alias_leaf_symlink = alias_ws.join(".beads").join("linked.jsonl");
+        assert_eq!(
+            canonicalize_internal_jsonl_parent(&canonical_beads, &alias_leaf_symlink),
+            canonical_beads.join("linked.jsonl"),
+            "symlinked leaf must remain lexical so downstream guards reject it"
+        );
+
+        let escape_dir = canonical_beads.join("escape");
+        symlink(&outside, &escape_dir).expect("create escape dir symlink");
+        let alias_escape = alias_ws.join(".beads").join("escape").join("issues.jsonl");
+        assert_eq!(
+            canonicalize_internal_jsonl_parent(&canonical_beads, &alias_escape),
+            canonical_beads.join("escape").join("issues.jsonl"),
+            "symlink below .beads must remain lexical so downstream guards reject it"
+        );
+
+        let genuinely_external = outside.join("issues.jsonl");
+        assert_eq!(
+            canonicalize_internal_jsonl_parent(&canonical_beads, &genuinely_external),
+            genuinely_external,
+            "external JSONL paths must stay unchanged"
         );
     }
 }

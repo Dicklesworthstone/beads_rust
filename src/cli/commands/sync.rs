@@ -1847,8 +1847,13 @@ fn validate_sync_paths(
     // Resolve the requested path to an absolute operator-facing location without
     // collapsing the final component. Raw-path validation must inspect the
     // actual path the operator asked sync to touch so symlink and `.git`
-    // invariants cannot be bypassed by early canonicalization.
+    // invariants cannot be bypassed by early canonicalization. If the path
+    // enters `.beads` through a symlinked workspace ancestor (e.g.
+    // `$root/alias -> $root/canonical`), canonicalize only the `.beads` prefix
+    // while leaving every member below `.beads` and the leaf lexical (#639).
     let jsonl_path = resolve_requested_sync_path(jsonl_path)?;
+    let jsonl_path =
+        crate::sync::path::canonicalize_internal_jsonl_parent(&canonical_beads, &jsonl_path);
 
     let extension = jsonl_path
         .extension()
@@ -1939,13 +1944,23 @@ fn validate_operator_requested_sync_path(beads_dir: &Path, jsonl_path: &Path) ->
             })?
     };
 
-    if !operator_path.starts_with(beads_dir) && !operator_path.starts_with(&canonical_beads) {
-        return Ok(());
-    }
-
+    // Only symlinks *below* the `.beads` anchor can carry a member out of the
+    // workspace. Symlinked ancestors above `.beads` (such as macOS `/var` ->
+    // `/private/var` or an operator's `$root/alias -> $root/canonical`) are
+    // ordinary filesystem layout and must not be rejected as escapes (#639).
     let mut candidate = PathBuf::new();
+    let mut inside_beads = false;
     for component in operator_path.components() {
         candidate.push(component.as_os_str());
+        if !inside_beads {
+            if candidate == beads_dir
+                || candidate == canonical_beads
+                || dunce::canonicalize(&candidate).is_ok_and(|resolved| resolved == canonical_beads)
+            {
+                inside_beads = true;
+            }
+            continue;
+        }
         let Ok(metadata) = fs::symlink_metadata(&candidate) else {
             continue;
         };
@@ -2821,20 +2836,23 @@ fn execute_flush(
             .get_metadata(METADATA_JSONL_CONTENT_HASH)?
             .as_deref()
             != Some(source.content_sha256())
-        && !crate::sync::full_export_matches_source(storage, source, retention_days, export_as_of)?
     {
-        // Keep the existing named-ID data-loss diagnostic when new IDs are
-        // present. Same-ID edits and purges need the content witness instead.
+        // Check for JSONL-only IDs before running a full export comparison:
+        // when JSONL carries an ID absent from both the database and pending
+        // purges, a full export of the database cannot match JSONL, so failing
+        // fast avoids a multi-second full-store serialization on large
+        // diverged stores (GitHub #637).
         let (_, source_ids) = analyze_jsonl_snapshot(source)?;
         let db_ids = storage
             .get_non_ephemeral_issue_ids()?
             .into_iter()
             .collect::<HashSet<_>>();
         let purged_ids = storage.get_purged_ids_pending_export()?;
-        let unknown_ids = source_ids
+        let mut unknown_ids = source_ids
             .iter()
             .filter(|id| !db_ids.contains(*id) && !purged_ids.contains(*id))
             .collect::<Vec<_>>();
+        unknown_ids.sort_unstable();
         if !unknown_ids.is_empty() {
             return Err(BeadsError::SyncConflict {
                 message: format!(
@@ -2852,6 +2870,12 @@ fn execute_flush(
                 .get_metadata(METADATA_JSONL_CONTENT_HASH)?
                 .is_none_or(|hash| hash.trim().is_empty());
         if !fresh_empty_source
+            && !crate::sync::full_export_matches_source(
+                storage,
+                source,
+                retention_days,
+                export_as_of,
+            )?
             && source_ids
                 .iter()
                 .all(|id| db_ids.contains(id) || purged_ids.contains(id))
@@ -2928,7 +2952,10 @@ fn execute_flush(
     }
 
     // Finalize export (clear dirty flags, update metadata) only after a
-    // clean export's anchor is durable.
+    // clean export's anchor is durable. Preserve a genuine post-commit
+    // authority loss verbatim, while reporting pre-commit failures (such as a
+    // busy WAL write lock or cooperative shutdown) accurately instead of
+    // claiming the database transaction committed (#644).
     finalize_export_under_authority(
         storage,
         &export_result,
@@ -2936,9 +2963,17 @@ fn execute_flush(
         jsonl_path,
         jsonl_authority,
     )
-    .map_err(|source| BeadsError::CommittedStateUnwitnessed {
-        operation: "flush JSONL export finalization".to_string(),
-        source: Box::new(source),
+    .map_err(|source| match source {
+        committed @ BeadsError::CommittedStateUnwitnessed { .. } => committed,
+        source => BeadsError::WithContext {
+            context: format!(
+                "Published {} but could not record export metadata in the database before committing; \
+                 re-run `br sync --flush-only` once the lock clears, or run `br sync --reconcile --dry-run` \
+                 to inspect before reconciling",
+                jsonl_path.display()
+            ),
+            source: Box::new(source),
+        },
     })?;
     crate::portable_history::finalize_export(storage, jsonl_path)?;
     info!("Export complete, cleared dirty flags");
@@ -5577,6 +5612,7 @@ fn load_supplied_merge_base(
     })?;
     let path = std::path::absolute(requested)
         .map_err(|e| BeadsError::Config(format!("Failed to resolve the --base path: {e}")))?;
+    let path = crate::sync::path::canonicalize_internal_jsonl_parent(&canonical_beads, &path);
     validate_sync_path_with_external(&path, &canonical_beads, allow_external)?;
     let source = crate::sync::capture_optional_jsonl_source(&path)?.ok_or_else(|| {
         BeadsError::Config(
@@ -8109,6 +8145,75 @@ mod tests {
         assert!(
             message.contains(".git") || message.contains("git"),
             "unexpected message: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_validate_sync_paths_accepts_symlinked_workspace_alias_and_rejects_internal_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let canonical_ws = temp.path().join("canonical");
+        let canonical_beads = canonical_ws.join(".beads");
+        let alias_ws = temp.path().join("alias");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&canonical_beads).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&canonical_ws, &alias_ws).unwrap();
+
+        let alias_beads = alias_ws.join(".beads");
+        let alias_jsonl = alias_beads.join("issues.jsonl");
+        fs::write(&alias_jsonl, "{}\n").unwrap();
+
+        let expected_beads = dunce::canonicalize(&canonical_beads).unwrap();
+        let policy_from_canonical =
+            validate_sync_paths(&expected_beads, &alias_jsonl, false).unwrap();
+        assert!(!policy_from_canonical.is_external);
+        assert_eq!(
+            policy_from_canonical.jsonl_path,
+            expected_beads.join("issues.jsonl")
+        );
+
+        let policy_from_alias = validate_sync_paths(&alias_beads, &alias_jsonl, false).unwrap();
+        assert!(!policy_from_alias.is_external);
+        assert_eq!(
+            policy_from_alias.jsonl_path,
+            expected_beads.join("issues.jsonl")
+        );
+
+        // Hostile control 1: symlinked leaf inside aliased .beads pointing outside.
+        let outside_file = outside.join("evil.jsonl");
+        fs::write(&outside_file, "{}\n").unwrap();
+        let leaf_link = canonical_beads.join("linked.jsonl");
+        symlink(&outside_file, &leaf_link).unwrap();
+        let leaf_err =
+            validate_sync_paths(&expected_beads, &alias_beads.join("linked.jsonl"), false)
+                .unwrap_err();
+        assert!(
+            leaf_err.to_string().contains("symlink"),
+            "symlinked leaf inside aliased .beads must be rejected: {leaf_err}"
+        );
+
+        // Hostile control 2: symlinked directory below .beads escaping outside.
+        let escape_dir = canonical_beads.join("escape");
+        symlink(&outside, &escape_dir).unwrap();
+        let dir_err = validate_sync_paths(
+            &expected_beads,
+            &alias_beads.join("escape").join("issues.jsonl"),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            dir_err.to_string().contains("symlink"),
+            "escaping directory inside aliased .beads must be rejected: {dir_err}"
+        );
+
+        // Hostile control 3: genuinely external path still requires opt-in.
+        let ext_err = validate_sync_paths(&expected_beads, &outside_file, false).unwrap_err();
+        assert!(
+            ext_err.to_string().contains("outside .beads"),
+            "genuinely external path must remain rejected without opt-in: {ext_err}"
         );
     }
 

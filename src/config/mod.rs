@@ -738,23 +738,43 @@ fn resolve_explicit_beads_dir(path: &Path, source: &str) -> Result<PathBuf> {
 }
 
 fn beads_dir_from_db_path(db_path: &Path) -> Option<PathBuf> {
-    let mut current = db_path.to_path_buf();
+    fn lexical_beads_dir_from_path(path: &Path) -> Option<PathBuf> {
+        let mut current = path.to_path_buf();
 
-    if current.file_name().is_some_and(is_beads_dir_name) {
-        return Some(current);
-    }
-
-    if current.is_file() {
-        current.pop();
         if current.file_name().is_some_and(is_beads_dir_name) {
             return Some(current);
         }
+
+        if current.is_file() {
+            current.pop();
+            if current.file_name().is_some_and(is_beads_dir_name) {
+                return Some(current);
+            }
+        }
+
+        path.ancestors()
+            .find(|ancestor| ancestor.file_name().is_some_and(is_beads_dir_name))
+            .map(Path::to_path_buf)
     }
 
-    db_path
-        .ancestors()
-        .find(|ancestor| ancestor.file_name().is_some_and(is_beads_dir_name))
-        .map(Path::to_path_buf)
+    if let Some(found) = lexical_beads_dir_from_path(db_path) {
+        return Some(found);
+    }
+
+    // If the database path reaches a `.beads` directory through a symlink
+    // whose lexical spelling lacks a `.beads` / `_beads` component (e.g.
+    // `--db store_a_alias/beads.db` where `store_a_alias -> A/.beads`),
+    // canonicalize the DB path (or its parent when not yet created) so the
+    // workspace `.write.lock` follows the target store rather than CWD (#636).
+    let canonical = dunce::canonicalize(db_path).ok().or_else(|| {
+        let parent = db_path.parent()?;
+        let canonical_parent = dunce::canonicalize(parent).ok()?;
+        Some(db_path.file_name().map_or_else(
+            || canonical_parent.clone(),
+            |name| canonical_parent.join(name),
+        ))
+    })?;
+    lexical_beads_dir_from_path(&canonical)
 }
 
 #[derive(Debug, Clone)]
@@ -6324,7 +6344,10 @@ fn resolve_jsonl_path(
     if let Ok(env_path) = env::var("BEADS_JSONL")
         && !env_path.trim().is_empty()
     {
-        return PathBuf::from(env_path);
+        return crate::sync::path::canonicalize_internal_jsonl_parent(
+            beads_dir,
+            &PathBuf::from(env_path),
+        );
     }
 
     // Priority 2: metadata.json override (if explicitly set to non-default)
@@ -6335,7 +6358,7 @@ fn resolve_jsonl_path(
     if is_explicit_override {
         let candidate = PathBuf::from(metadata_jsonl);
         return if candidate.is_absolute() {
-            candidate
+            crate::sync::path::canonicalize_internal_jsonl_parent(beads_dir, &candidate)
         } else {
             beads_dir.join(candidate)
         };
@@ -6347,7 +6370,11 @@ fn resolve_jsonl_path(
     if db_override.is_some() {
         return db_override.and_then(|path| path.parent()).map_or_else(
             || beads_dir.join(DEFAULT_JSONL_FILENAME),
-            |parent| discover_jsonl(parent).unwrap_or_else(|| parent.join(DEFAULT_JSONL_FILENAME)),
+            |parent| {
+                let sibling =
+                    discover_jsonl(parent).unwrap_or_else(|| parent.join(DEFAULT_JSONL_FILENAME));
+                crate::sync::path::canonicalize_internal_jsonl_parent(beads_dir, &sibling)
+            },
         );
     }
 
@@ -8824,6 +8851,40 @@ labels:
         .expect("relative cli db override should reuse discovered workspace");
 
         assert_eq!(discovered, beads_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_beads_dir_with_cli_follows_symlinked_alias_db_override_over_cwd() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("tempdir");
+        let store_a_beads = temp.path().join("store_a").join(".beads");
+        let store_b_root = temp.path().join("store_b");
+        let store_b_beads = store_b_root.join(".beads");
+        fs::create_dir_all(&store_a_beads).expect("create store A .beads");
+        fs::create_dir_all(&store_b_beads).expect("create store B .beads");
+
+        let alias_without_beads_name = temp.path().join("store_a_alias");
+        symlink(&store_a_beads, &alias_without_beads_name).expect("create symlink alias");
+        let aliased_db = alias_without_beads_name.join("beads.db");
+        fs::write(&aliased_db, b"").expect("seed db file");
+
+        let discovered = discover_beads_dir_with_cli_from(
+            Some(&store_b_root),
+            &CliOverrides {
+                db: Some(aliased_db),
+                ..CliOverrides::default()
+            },
+            Some(&store_b_beads),
+            None,
+        )
+        .expect("symlinked alias pointing into store A .beads should resolve store A");
+
+        assert_eq!(
+            dunce::canonicalize(&discovered).expect("canonical discovered"),
+            dunce::canonicalize(&store_a_beads).expect("canonical store A")
+        );
     }
 
     #[test]

@@ -1944,6 +1944,180 @@ fn e2e_forced_rebuild_refuses_conflicting_dirty_closure_before_replacement() {
     }
 }
 
+/// GitHub #639: when a workspace is accessed through a symlinked ancestor
+/// directory (`$root/alias -> $root/canonical`) with `BEADS_DIR`,
+/// `BEADS_JSONL`, and `--db` all using the aliased path, `br sync --reconcile`,
+/// `br sync --status`, `br list`, and `br create` must recognize the JSONL as
+/// internal while continuing to reject symlink escapes below `.beads`.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn e2e_sync_accepts_symlinked_workspace_alias_jsonl_and_rejects_escapes() {
+    use std::os::unix::fs::symlink;
+
+    let _log =
+        common::test_log("e2e_sync_accepts_symlinked_workspace_alias_jsonl_and_rejects_escapes");
+    let workspace = BrWorkspace::new();
+    let canonical_ws = workspace.root.join("canonical");
+    let alias_ws = workspace.root.join("alias");
+    let outside = workspace.root.join("outside");
+    fs::create_dir_all(&canonical_ws).expect("create canonical workspace");
+    fs::create_dir_all(&outside).expect("create outside dir");
+    symlink(&canonical_ws, &alias_ws).expect("create workspace alias symlink");
+
+    let canonical_beads = canonical_ws.join(".beads");
+    let alias_beads = alias_ws.join(".beads");
+    let alias_db = alias_beads.join("beads.db");
+    let alias_jsonl = alias_beads.join("issues.jsonl");
+    let canonical_db = canonical_beads.join("beads.db");
+    let canonical_jsonl = canonical_beads.join("issues.jsonl");
+
+    // Initialize and create an issue in the canonical workspace.
+    let canonical_env = [
+        ("BEADS_DIR", canonical_beads.to_string_lossy().into_owned()),
+        (
+            "BEADS_JSONL",
+            canonical_jsonl.to_string_lossy().into_owned(),
+        ),
+    ];
+    let init = common::cli::run_br_with_env(
+        &workspace,
+        ["init", "--db", &canonical_db.to_string_lossy()],
+        canonical_env.clone(),
+        "init_canonical_639",
+    );
+    assert!(init.status.success(), "init failed: {}", init.stderr);
+
+    let create = common::cli::run_br_with_env(
+        &workspace,
+        [
+            "create",
+            "Seed issue",
+            "--db",
+            &canonical_db.to_string_lossy(),
+        ],
+        canonical_env.clone(),
+        "create_canonical_639",
+    );
+    assert!(create.status.success(), "create failed: {}", create.stderr);
+
+    let flush = common::cli::run_br_with_env(
+        &workspace,
+        [
+            "sync",
+            "--flush-only",
+            "--db",
+            &canonical_db.to_string_lossy(),
+        ],
+        canonical_env,
+        "flush_canonical_639",
+    );
+    assert!(flush.status.success(), "flush failed: {}", flush.stderr);
+
+    // Now drive the exact same store through the symlinked workspace alias.
+    let alias_env = [
+        ("BEADS_DIR", alias_beads.to_string_lossy().into_owned()),
+        ("BEADS_JSONL", alias_jsonl.to_string_lossy().into_owned()),
+    ];
+    let reconcile = common::cli::run_br_with_env(
+        &workspace,
+        [
+            "sync",
+            "--reconcile",
+            "--dry-run",
+            "--db",
+            &alias_db.to_string_lossy(),
+            "--json",
+        ],
+        alias_env.clone(),
+        "reconcile_alias_639",
+    );
+    assert!(
+        reconcile.status.success(),
+        "sync --reconcile via symlinked workspace alias must succeed, stderr: {}",
+        reconcile.stderr
+    );
+
+    let status = common::cli::run_br_with_env(
+        &workspace,
+        [
+            "sync",
+            "--status",
+            "--db",
+            &alias_db.to_string_lossy(),
+            "--json",
+        ],
+        alias_env.clone(),
+        "status_alias_639",
+    );
+    assert!(
+        status.status.success(),
+        "sync --status via alias failed: {}",
+        status.stderr
+    );
+
+    let list = common::cli::run_br_with_env(
+        &workspace,
+        ["list", "--db", &alias_db.to_string_lossy(), "--json"],
+        alias_env.clone(),
+        "list_alias_639",
+    );
+    assert!(
+        list.status.success(),
+        "list via alias failed: {}",
+        list.stderr
+    );
+
+    let create_via_alias = common::cli::run_br_with_env(
+        &workspace,
+        [
+            "create",
+            "Created through alias",
+            "--db",
+            &alias_db.to_string_lossy(),
+        ],
+        alias_env.clone(),
+        "create_alias_639",
+    );
+    assert!(
+        create_via_alias.status.success(),
+        "create via alias failed: {}",
+        create_via_alias.stderr
+    );
+
+    // Hostile control: a symlink leaf inside the aliased .beads pointing outside
+    // must still be rejected.
+    let outside_jsonl = outside.join("escaped.jsonl");
+    fs::write(&outside_jsonl, "").expect("write outside jsonl");
+    symlink(&outside_jsonl, canonical_beads.join("escaped.jsonl")).expect("create leaf symlink");
+    let escaped_env = [
+        ("BEADS_DIR", alias_beads.to_string_lossy().into_owned()),
+        (
+            "BEADS_JSONL",
+            alias_beads
+                .join("escaped.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    ];
+    let escaped = common::cli::run_br_with_env(
+        &workspace,
+        [
+            "sync",
+            "--status",
+            "--db",
+            &alias_db.to_string_lossy(),
+            "--json",
+        ],
+        escaped_env,
+        "status_escaped_leaf_639",
+    );
+    assert!(
+        !escaped.status.success(),
+        "symlink leaf escaping .beads must remain rejected"
+    );
+}
+
 /// Invoke the C `sqlite3` CLI to run `PRAGMA integrity_check` against the
 /// given database.  Returns stdout verbatim (expected to be "ok\n" for a
 /// clean DB).  If the binary is missing the test falls back to the string
