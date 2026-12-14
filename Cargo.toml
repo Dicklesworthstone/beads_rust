@@ -69,7 +69,7 @@ clap_complete = { version = "4.6.11", features = ["unstable-dynamic"] }
 # Upgrade the family together, with the Asupersync pin below; the engine-family
 # gate (tests/test_fsqlite_family_gate.py) fails on mixed pins or a second
 # Asupersync runtime in the lock.
-fsqlite = { version = "=0.5.1", default-features = false, features = [
+fsqlite = { version = "=0.6.0", default-features = false, features = [
     "native",
     "linux-asupersync-uring",
     "fts5",
@@ -77,20 +77,20 @@ fsqlite = { version = "=0.5.1", default-features = false, features = [
     "icu",
     "misc",
 ] }
-fsqlite-types = { version = "=0.5.1" }
-fsqlite-error = { version = "=0.5.1" }
-fsqlite-core = { version = "=0.5.1" }
-fsqlite-func = { version = "=0.5.1" }
-fsqlite-vdbe = { version = "=0.5.1" }
-fsqlite-vfs = { version = "=0.5.1" }
-fsqlite-pager = { version = "=0.5.1" }
-fsqlite-parser = { version = "=0.5.1" }
-fsqlite-planner = { version = "=0.5.1" }
-fsqlite-wal = { version = "=0.5.1" }
-fsqlite-btree = { version = "=0.5.1" }
-fsqlite-ast = { version = "=0.5.1" }
-fsqlite-mvcc = { version = "=0.5.1" }
-fsqlite-observability = { version = "=0.5.1" }
+fsqlite-types = { version = "=0.6.0" }
+fsqlite-error = { version = "=0.6.0" }
+fsqlite-core = { version = "=0.6.0" }
+fsqlite-func = { version = "=0.6.0" }
+fsqlite-vdbe = { version = "=0.6.0" }
+fsqlite-vfs = { version = "=0.6.0" }
+fsqlite-pager = { version = "=0.6.0" }
+fsqlite-parser = { version = "=0.6.0" }
+fsqlite-planner = { version = "=0.6.0" }
+fsqlite-wal = { version = "=0.6.0" }
+fsqlite-btree = { version = "=0.6.0" }
+fsqlite-ast = { version = "=0.6.0" }
+fsqlite-mvcc = { version = "=0.6.0" }
+fsqlite-observability = { version = "=0.6.0" }
 
 # Current-thread runtime that drives fsqlite's async (!Send) futures to
 # completion behind the synchronous `franken_sync::Connection` bridge.
