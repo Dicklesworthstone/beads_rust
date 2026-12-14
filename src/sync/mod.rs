@@ -21526,6 +21526,16 @@ pub(crate) fn restore_preserved_issues(
     restore_preserved_issues_with_omissions(storage, preserved, &BTreeSet::new())
 }
 
+fn tombstone_matches_imported_jsonl(merged: &Issue, incoming: &Issue) -> bool {
+    let mut normalized_incoming = incoming.clone();
+    normalize_tombstone_evidence(&mut normalized_incoming);
+    normalized_incoming.content_hash = Some(crate::util::content_hash(&normalized_incoming));
+    persisted_import_issue_equals(merged, &normalized_incoming)
+        && merged.bypassed_policy == normalized_incoming.bypassed_policy
+        && merged.bypass_reason == normalized_incoming.bypass_reason
+        && merged.policy_gates_fired == normalized_incoming.policy_gates_fired
+}
+
 fn restore_preserved_issues_with_omissions(
     storage: &mut SqliteStorage,
     preserved: &[PreservedIssue],
@@ -21567,26 +21577,31 @@ fn restore_preserved_issues_with_omissions(
                 if entry.issue.status == crate::model::Status::Tombstone
                     && let Some(incoming) = storage.get_issue_for_export(&entry.issue.id)?
                 {
-                    return merge_preserved_tombstone(entry, &incoming);
+                    let merged = merge_preserved_tombstone(entry, &incoming)?;
+                    let already_in_jsonl = incoming.status == crate::model::Status::Tombstone
+                        && tombstone_matches_imported_jsonl(&merged.issue, &incoming);
+                    return Ok((merged, already_in_jsonl));
                 }
-                Ok(entry.clone())
+                Ok((entry.clone(), false))
             })
             .collect::<Result<Vec<_>>>()?;
-        for entry in &restored {
+        for (entry, _) in &restored {
             storage.upsert_issue_for_local_restore_in_tx(&entry.issue)?;
         }
-        for entry in &restored {
-            if let Some(labels) = &entry.labels {
-                storage.sync_labels_for_import_in_tx(&entry.issue.id, labels)?;
-            }
-            if let Some(dependencies) = &entry.dependencies {
-                storage.sync_dependencies_for_import_in_tx(&entry.issue.id, dependencies)?;
-            }
-            if let Some(comments) = &entry.comments {
-                storage.sync_comments_for_import_in_tx(&entry.issue.id, comments)?;
-            }
-            if !import_omitted_tombstones.contains(&entry.issue.id) {
-                storage.replace_dirty_issue_marker_in_tx(&entry.issue.id, &marked_at)?;
+        for (entry, already_in_jsonl) in &restored {
+            if !*already_in_jsonl {
+                if let Some(labels) = &entry.labels {
+                    storage.sync_labels_for_import_in_tx(&entry.issue.id, labels)?;
+                }
+                if let Some(dependencies) = &entry.dependencies {
+                    storage.sync_dependencies_for_import_in_tx(&entry.issue.id, dependencies)?;
+                }
+                if let Some(comments) = &entry.comments {
+                    storage.sync_comments_for_import_in_tx(&entry.issue.id, comments)?;
+                }
+                if !import_omitted_tombstones.contains(&entry.issue.id) {
+                    storage.replace_dirty_issue_marker_in_tx(&entry.issue.id, &marked_at)?;
+                }
             }
         }
         if !import_omitted_tombstones.is_empty() {
@@ -21690,10 +21705,7 @@ pub(crate) fn tombstones_missing_from_jsonl_tombstones(
         let merged = merge_preserved_tombstone(&local, &incoming)?;
         if incoming.status != crate::model::Status::Tombstone {
             preserved_non_tombstone_conflicts += 1;
-        } else if persisted_import_issue_equals(&merged.issue, &incoming)
-            && merged.issue.bypassed_policy == incoming.bypassed_policy
-            && merged.issue.bypass_reason == incoming.bypass_reason
-            && merged.issue.policy_gates_fired == incoming.policy_gates_fired
+        } else if tombstone_matches_imported_jsonl(&merged.issue, &incoming)
             && merged.issue.source_repo_path == incoming.source_repo_path
         {
             skipped_already_flushed += 1;
@@ -31840,6 +31852,52 @@ mod tests {
                 "fully joined history needs no second restore"
             );
         }
+    }
+
+    #[test]
+    fn test_tombstone_rebuild_preserves_source_repo_path_without_redirtying_flushed_row() {
+        let temp = TempDir::new().unwrap();
+        let source_path = temp.path().join("issues.jsonl");
+        let mut local = created_issue("bd-tombstone-clean", "Stale local title", 10);
+        local.status = Status::Tombstone;
+        local.deleted_at = Some(fixed_time_merge(80));
+        local.deleted_by = Some("deleter".to_string());
+        local.delete_reason = Some("Retired".to_string());
+        local.original_type = Some("task".to_string());
+        local.updated_at = fixed_time_merge(100);
+        local.source_repo_path = Some("/local/workspace".to_string());
+
+        let mut incoming = local.clone();
+        incoming.title = "Authoritative JSONL title".to_string();
+        incoming.source_repo_path = None;
+        write_jsonl_issues(&source_path, &[&incoming]);
+
+        let storage = SqliteStorage::open_memory().unwrap();
+        storage.upsert_issue_for_import(&local).unwrap();
+        let source = capture_jsonl_source_snapshot(&source_path).unwrap();
+        let preserved =
+            tombstones_missing_from_jsonl_tombstones(snapshot_tombstones(&storage), &source)
+                .unwrap();
+        assert_eq!(
+            preserved.len(),
+            1,
+            "machine-local source_repo_path must still be preserved across rebuild"
+        );
+
+        let mut rebuilt = SqliteStorage::open_memory().unwrap();
+        import_from_jsonl(&mut rebuilt, &source_path, &ImportConfig::default(), None).unwrap();
+        restore_tombstones_after_rebuild(&mut rebuilt, &preserved).unwrap();
+
+        let restored = rebuilt.get_issue_for_export(&local.id).unwrap().unwrap();
+        assert_eq!(restored.title, "Authoritative JSONL title");
+        assert_eq!(
+            restored.source_repo_path.as_deref(),
+            Some("/local/workspace")
+        );
+        assert!(
+            rebuilt.get_dirty_issue_ids().unwrap().is_empty(),
+            "restoring only machine-local source_repo_path on a tombstone already in JSONL must not re-dirty it"
+        );
     }
 
     #[test]
