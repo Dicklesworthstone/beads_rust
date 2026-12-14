@@ -1,0 +1,639 @@
+{
+  "candidate_performance_qualified": false,
+  "negative_controls": {
+    "payload": {
+      "negative_controls": {
+        "changed_body": "rejected",
+        "duplicate": "rejected",
+        "missing": "rejected",
+        "reordered": "rejected",
+        "wrong_id": "rejected",
+        "wrong_owner": "rejected",
+        "wrong_time": "rejected"
+      },
+      "positive_control": "passed",
+      "release_qualified": false
+    },
+    "stored_unselected_title": {
+      "harness_sha256": "d94baa163120ea27cc3c7590ac53db879f43e9fb79a135eadbfec39018755377",
+      "issue_id": "probe-00005",
+      "negative_control": "stored title corruption on an issue absent from all timed workloads",
+      "observed_error": "wrong issue field title for probe-00005",
+      "rejected": true
+    },
+    "timeout": {
+      "failure_receipt_sha256": "1cda26f7f14db9057223841f534bf65ffac6017e866f4655edadcce6d03c500a",
+      "supervisor_exit_code": -9,
+      "timed_out": true,
+      "usage_receipt_error": "[Errno 2] No such file or directory: '/workspace/scratch/381bd26d9b8a/qualification/comment-harness-timeout-control/commands/000001.usage.json'"
+    }
+  },
+  "partial_full_campaign": {
+    "captured_path": "/workspace/scratch/381bd26d9b8a/qualification/comment-baseline-full",
+    "comments": 10000,
+    "completed_issue_size": 200,
+    "failed_import": {
+      "arguments": [
+        "sync",
+        "--import-only",
+        "--force",
+        "--json"
+      ],
+      "cause": "SIGKILL observed; no stderr diagnostic; no stronger cause asserted",
+      "comments": 100000,
+      "failure_receipt_sha256": "a6fb97b376e3d0bf6bf769aeb8f78e44097108e9c89d47c340f62e2e31751c8f",
+      "issues": 2000,
+      "receipt_sha256": "487ff3748a3ad5dca6be39a43b446da02617218dfe9a1d5c3b24a52d4a761dc1",
+      "stderr": {
+        "bytes": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "timed_out": false,
+      "timeout_seconds": 600,
+      "usage": {
+        "cpu_seconds": 24.295325,
+        "exit_code": 137,
+        "input_blocks": 1243456,
+        "major_faults": 127,
+        "minor_faults": 29148,
+        "output_blocks": 627784,
+        "peak_rss_bytes": 2436182016,
+        "schema": "br.bounded-write-usage.v1",
+        "start_ns": 1523611953471,
+        "stop_ns": 1546592860314,
+        "system_seconds": 11.860173,
+        "terminating_signal": 9,
+        "user_seconds": 12.435152,
+        "wall_seconds": 22.980906843
+      }
+    },
+    "full_campaign_passed": false,
+    "measurement_rows": 18,
+    "measurements": [
+      {
+        "candidate_over_baseline": {
+          "cpu_seconds": 1.086217733370901,
+          "peak_rss_bytes": 0.9958753437213566,
+          "wall_seconds": 1.0850506322327518
+        },
+        "issues": 200,
+        "sides": {
+          "baseline": {
+            "cpu_seconds": {
+              "max": 0.093659,
+              "median": 0.046139,
+              "min": 0.045325
+            },
+            "peak_rss_bytes": {
+              "max": 89583616,
+              "median": 89374720,
+              "min": 88973312
+            },
+            "samples": 3,
+            "wall_seconds": {
+              "max": 0.094497227,
+              "median": 0.047973788,
+              "min": 0.047097266
+            }
+          },
+          "candidate": {
+            "cpu_seconds": {
+              "max": 0.057588,
+              "median": 0.050117,
+              "min": 0.03966
+            },
+            "peak_rss_bytes": {
+              "max": 89378816,
+              "median": 89006080,
+              "min": 88875008
+            },
+            "samples": 3,
+            "wall_seconds": {
+              "max": 0.05949334,
+              "median": 0.052053989,
+              "min": 0.041871286
+            }
+          }
+        },
+        "workload": "comments-list"
+      },
+      {
+        "candidate_over_baseline": {
+          "cpu_seconds": 1.0030886863363428,
+          "peak_rss_bytes": 0.9967389827437837,
+          "wall_seconds": 1.0094862181125586
+        },
+        "issues": 200,
+        "sides": {
+          "baseline": {
+            "cpu_seconds": {
+              "max": 0.079499,
+              "median": 0.046298,
+              "min": 0.046164
+            },
+            "peak_rss_bytes": {
+              "max": 90497024,
+              "median": 90435584,
+              "min": 90361856
+            },
+            "samples": 3,
+            "wall_seconds": {
+              "max": 0.082681105,
+              "median": 0.04839758,
+              "min": 0.047006735
+            }
+          },
+          "candidate": {
+            "cpu_seconds": {
+              "max": 0.069029,
+              "median": 0.046441,
+              "min": 0.043472
+            },
+            "peak_rss_bytes": {
+              "max": 90431488,
+              "median": 90140672,
+              "min": 89927680
+            },
+            "samples": 3,
+            "wall_seconds": {
+              "max": 0.069472994,
+              "median": 0.04885669,
+              "min": 0.046033228
+            }
+          }
+        },
+        "workload": "show1"
+      },
+      {
+        "candidate_over_baseline": {
+          "cpu_seconds": 1.0018562032772154,
+          "peak_rss_bytes": 1.0049429009715356,
+          "wall_seconds": 1.0033831255083816
+        },
+        "issues": 200,
+        "sides": {
+          "baseline": {
+            "cpu_seconds": {
+              "max": 0.952782,
+              "median": 0.609847,
+              "min": 0.562747
+            },
+            "peak_rss_bytes": {
+              "max": 96829440,
+              "median": 96124928,
+              "min": 95940608
+            },
+            "samples": 3,
+            "wall_seconds": {
+              "max": 0.964714057,
+              "median": 0.610775153,
+              "min": 0.567591377
+            }
+          },
+          "candidate": {
+            "cpu_seconds": {
+              "max": 0.611412,
+              "median": 0.610979,
+              "min": 0.594076
+            },
+            "peak_rss_bytes": {
+              "max": 96600064,
+              "median": 96600064,
+              "min": 96321536
+            },
+            "samples": 3,
+            "wall_seconds": {
+              "max": 0.613483065,
+              "median": 0.612841482,
+              "min": 0.597553959
+            }
+          }
+        },
+        "workload": "show20"
+      }
+    ],
+    "sample_rows": 24,
+    "supplemental_all_issue_checks": {
+      "checks": [
+        {
+          "all_expected_issue_fields": true,
+          "comments_verified": 10000,
+          "issues_verified": 200,
+          "phase": "before",
+          "side": "baseline"
+        },
+        {
+          "all_expected_issue_fields": true,
+          "comments_verified": 10000,
+          "issues_verified": 200,
+          "phase": "after",
+          "side": "baseline"
+        },
+        {
+          "all_expected_issue_fields": true,
+          "comments_verified": 10000,
+          "issues_verified": 200,
+          "phase": "before",
+          "side": "candidate"
+        },
+        {
+          "all_expected_issue_fields": true,
+          "comments_verified": 10000,
+          "issues_verified": 200,
+          "phase": "after",
+          "side": "candidate"
+        }
+      ],
+      "full_campaign_passed": false,
+      "harness_sha256": "d94baa163120ea27cc3c7590ac53db879f43e9fb79a135eadbfec39018755377",
+      "release_qualified": false
+    }
+  },
+  "proof_class": "A/A harness and correctness controls; not candidate performance",
+  "release_qualified": false,
+  "schema": "br.gh645.cli-controls.v1",
+  "smokes": [
+    {
+      "binary": {
+        "build": "official v0.7.6 x86_64-unknown-linux-gnu",
+        "bytes": 48418216,
+        "lockfile": null,
+        "path": "/workspace/scratch/381bd26d9b8a/qualification/baseline-gnu/br",
+        "sha256": "73cbef7f11680b8349ef5b465d002e404272cc6c06b0f95a86035b488b1844b9",
+        "source": "ad4212f562ca59864946b8620c1361f0933ee4a8",
+        "version": "br 0.7.6"
+      },
+      "captured_path": "/workspace/scratch/381bd26d9b8a/qualification/comment-harness-aa-smoke-2",
+      "commands": 26,
+      "commands_and_correctness_passed": true,
+      "dimensions": {
+        "comment_bytes": 1500,
+        "comments_per_issue": 50,
+        "repeats": 2,
+        "sizes": [
+          20
+        ],
+        "warmups": 1
+      },
+      "harness_hash_origin": "retained script snapshots hashed during evidence-pack assembly",
+      "harness_sources": {
+        "bench_bounded_write.py": {
+          "bytes": 41354,
+          "sha256": "5e3175f6804f0c3c4868e5eae244e414e577daea3bdefddbaf4c16371000618c"
+        },
+        "bench_comments_645.py": {
+          "bytes": 20271,
+          "sha256": "2ea5777bc74c9e11934a0fbc6e7240795271298fbf7a3ca648d1322c8dbdf523"
+        }
+      },
+      "label": "initial successful smoke",
+      "measurement_rows": 12,
+      "measurements": [
+        {
+          "candidate_over_baseline": {
+            "cpu_seconds": 32.43316278938293,
+            "peak_rss_bytes": 0.9506711409395974,
+            "wall_seconds": 11.043667721906523
+          },
+          "issues": 20,
+          "sides": {
+            "baseline": {
+              "cpu_seconds": {
+                "max": 0.06571,
+                "median": 0.0530655,
+                "min": 0.040421
+              },
+              "peak_rss_bytes": {
+                "max": 63819776,
+                "median": 61030400.0,
+                "min": 58241024
+              },
+              "samples": 2,
+              "wall_seconds": {
+                "max": 0.3409403,
+                "median": 0.264191753,
+                "min": 0.187443206
+              }
+            },
+            "candidate": {
+              "cpu_seconds": {
+                "max": 3.382607,
+                "median": 1.721082,
+                "min": 0.059557
+              },
+              "peak_rss_bytes": {
+                "max": 62066688,
+                "median": 58019840.0,
+                "min": 53972992
+              },
+              "samples": 2,
+              "wall_seconds": {
+                "max": 5.650369052,
+                "median": 2.9176459350000004,
+                "min": 0.184922818
+              }
+            }
+          },
+          "workload": "comments-list"
+        },
+        {
+          "candidate_over_baseline": {
+            "cpu_seconds": 1.040701169930711,
+            "peak_rss_bytes": 0.9349979916990226,
+            "wall_seconds": 1.4418157630730701
+          },
+          "issues": 20,
+          "sides": {
+            "baseline": {
+              "cpu_seconds": {
+                "max": 0.148877,
+                "median": 0.10145900000000001,
+                "min": 0.054041
+              },
+              "peak_rss_bytes": {
+                "max": 64487424,
+                "median": 61186048.0,
+                "min": 57884672
+              },
+              "samples": 2,
+              "wall_seconds": {
+                "max": 0.531125538,
+                "median": 0.39853987049999995,
+                "min": 0.265954203
+              }
+            },
+            "candidate": {
+              "cpu_seconds": {
+                "max": 0.144413,
+                "median": 0.1055885,
+                "min": 0.066764
+              },
+              "peak_rss_bytes": {
+                "max": 62296064,
+                "median": 57208832.0,
+                "min": 52121600
+              },
+              "samples": 2,
+              "wall_seconds": {
+                "max": 0.726590886,
+                "median": 0.5746210675,
+                "min": 0.422651249
+              }
+            }
+          },
+          "workload": "show1"
+        },
+        {
+          "candidate_over_baseline": {
+            "cpu_seconds": 0.4112695567246232,
+            "peak_rss_bytes": 1.041359343765079,
+            "wall_seconds": 0.2705995245722151
+          },
+          "issues": 20,
+          "sides": {
+            "baseline": {
+              "cpu_seconds": {
+                "max": 0.541223,
+                "median": 0.4013645,
+                "min": 0.261506
+              },
+              "peak_rss_bytes": {
+                "max": 60280832,
+                "median": 59420672.0,
+                "min": 58560512
+              },
+              "samples": 2,
+              "wall_seconds": {
+                "max": 1.334593572,
+                "median": 1.0458637794999999,
+                "min": 0.757133987
+              }
+            },
+            "candidate": {
+              "cpu_seconds": {
+                "max": 0.184865,
+                "median": 0.16506900000000002,
+                "min": 0.145273
+              },
+              "peak_rss_bytes": {
+                "max": 62918656,
+                "median": 61878272.0,
+                "min": 60837888
+              },
+              "samples": 2,
+              "wall_seconds": {
+                "max": 0.323186552,
+                "median": 0.2830102415,
+                "min": 0.242833931
+              }
+            }
+          },
+          "workload": "show20"
+        }
+      ],
+      "metadata_receipt": {
+        "bytes": 3498,
+        "sha256": "ba6a99aff8c43a33aa8dedac152cfcea6a98a49ddbce8182ac1f7e450353ef22"
+      },
+      "release_qualified": false,
+      "same_binary": true,
+      "sample_rows": 18,
+      "started_utc": "2026-12-14T00:02:08.445635+00:00",
+      "summary_receipt": {
+        "bytes": 4025,
+        "sha256": "0bc6d71b7bb2b9a86e6b6e1398bd9ce7d39776586cc19ba70b371acc320b5c89"
+      }
+    },
+    {
+      "binary": {
+        "build": "official v0.7.6 x86_64-unknown-linux-gnu",
+        "bytes": 48418216,
+        "lockfile": null,
+        "path": "/workspace/scratch/381bd26d9b8a/qualification/baseline-gnu/br",
+        "sha256": "73cbef7f11680b8349ef5b465d002e404272cc6c06b0f95a86035b488b1844b9",
+        "source": "ad4212f562ca59864946b8620c1361f0933ee4a8",
+        "version": "br 0.7.6"
+      },
+      "captured_path": "/workspace/scratch/381bd26d9b8a/qualification/comment-harness-aa-smoke-stored-issues",
+      "commands": 26,
+      "commands_and_correctness_passed": true,
+      "dimensions": {
+        "comment_bytes": 1500,
+        "comments_per_issue": 50,
+        "repeats": 2,
+        "sizes": [
+          20
+        ],
+        "warmups": 1
+      },
+      "harness_hash_origin": "recorded metadata",
+      "harness_sources": {
+        "bench_bounded_write.py": {
+          "bytes": 41354,
+          "sha256": "5e3175f6804f0c3c4868e5eae244e414e577daea3bdefddbaf4c16371000618c"
+        },
+        "bench_comments_645.py": {
+          "bytes": 20849,
+          "sha256": "d94baa163120ea27cc3c7590ac53db879f43e9fb79a135eadbfec39018755377"
+        }
+      },
+      "label": "stronger all-stored-issues oracle",
+      "measurement_rows": 12,
+      "measurements": [
+        {
+          "candidate_over_baseline": {
+            "cpu_seconds": 1.608215685802929,
+            "peak_rss_bytes": 1.004514435695538,
+            "wall_seconds": 1.672976502658903
+          },
+          "issues": 20,
+          "sides": {
+            "baseline": {
+              "cpu_seconds": {
+                "max": 0.024274,
+                "median": 0.020789500000000002,
+                "min": 0.017305
+              },
+              "peak_rss_bytes": {
+                "max": 58626048,
+                "median": 58521600.0,
+                "min": 58417152
+              },
+              "samples": 2,
+              "wall_seconds": {
+                "max": 0.025048569,
+                "median": 0.021220784,
+                "min": 0.017392999
+              }
+            },
+            "candidate": {
+              "cpu_seconds": {
+                "max": 0.049053,
+                "median": 0.033434,
+                "min": 0.017815
+              },
+              "peak_rss_bytes": {
+                "max": 58810368,
+                "median": 58785792.0,
+                "min": 58761216
+              },
+              "samples": 2,
+              "wall_seconds": {
+                "max": 0.051919733,
+                "median": 0.035501873,
+                "min": 0.019084013
+              }
+            }
+          },
+          "workload": "comments-list"
+        },
+        {
+          "candidate_over_baseline": {
+            "cpu_seconds": 1.3576241288568869,
+            "peak_rss_bytes": 0.9927062547306131,
+            "wall_seconds": 1.3296611918317347
+          },
+          "issues": 20,
+          "sides": {
+            "baseline": {
+              "cpu_seconds": {
+                "max": 0.017969,
+                "median": 0.0172905,
+                "min": 0.016612
+              },
+              "peak_rss_bytes": {
+                "max": 59555840,
+                "median": 59527168.0,
+                "min": 59498496
+              },
+              "samples": 2,
+              "wall_seconds": {
+                "max": 0.019430291,
+                "median": 0.018860112,
+                "min": 0.018289933
+              }
+            },
+            "candidate": {
+              "cpu_seconds": {
+                "max": 0.025374,
+                "median": 0.023474000000000002,
+                "min": 0.021574
+              },
+              "peak_rss_bytes": {
+                "max": 59535360,
+                "median": 59092992.0,
+                "min": 58650624
+              },
+              "samples": 2,
+              "wall_seconds": {
+                "max": 0.026997498,
+                "median": 0.025077559,
+                "min": 0.02315762
+              }
+            }
+          },
+          "workload": "show1"
+        },
+        {
+          "candidate_over_baseline": {
+            "cpu_seconds": 0.8854451101360833,
+            "peak_rss_bytes": 1.0033409060537217,
+            "wall_seconds": 0.8529466201605336
+          },
+          "issues": 20,
+          "sides": {
+            "baseline": {
+              "cpu_seconds": {
+                "max": 0.130338,
+                "median": 0.1122475,
+                "min": 0.094157
+              },
+              "peak_rss_bytes": {
+                "max": 61595648,
+                "median": 61300736.0,
+                "min": 61005824
+              },
+              "samples": 2,
+              "wall_seconds": {
+                "max": 0.142047412,
+                "median": 0.118826191,
+                "min": 0.09560497
+              }
+            },
+            "candidate": {
+              "cpu_seconds": {
+                "max": 0.11268,
+                "median": 0.099389,
+                "min": 0.086098
+              },
+              "peak_rss_bytes": {
+                "max": 61632512,
+                "median": 61505536.0,
+                "min": 61378560
+              },
+              "samples": 2,
+              "wall_seconds": {
+                "max": 0.116404477,
+                "median": 0.10135239800000001,
+                "min": 0.086300319
+              }
+            }
+          },
+          "workload": "show20"
+        }
+      ],
+      "metadata_receipt": {
+        "bytes": 3994,
+        "sha256": "43acabfe05c0faa155ee25420e223f61dc3af7cd5a066ce6ca9256cc5bd73cfa"
+      },
+      "release_qualified": false,
+      "same_binary": true,
+      "sample_rows": 18,
+      "started_utc": "2026-12-14T00:10:34.263407+00:00",
+      "summary_receipt": {
+        "bytes": 4010,
+        "sha256": "d0af4a93f920eb9c171d261c81ea912513d9c939c115f48b61b22c3d29d243ce"
+      }
+    }
+  ]
+}

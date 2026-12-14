@@ -1,0 +1,353 @@
+{
+  "all_data_unchanged": true,
+  "binaries": {
+    "gnu": {
+      "archive": {
+        "bytes": 20216929,
+        "name": "br-0.7.6-linux_amd64.tar.gz",
+        "sha256": "56baae2df5e7cc6f6537e05fd5f560192a9d5ceb02659c61b10b9610b45eb3ef",
+        "url": "https://github.com/Dicklesworthstone/beads_rust/releases/download/v0.7.6/br-0.7.6-linux_amd64.tar.gz"
+      },
+      "archive_sidecar": "56baae2df5e7cc6f6537e05fd5f560192a9d5ceb02659c61b10b9610b45eb3ef  br-0.7.6-linux_amd64.tar.gz",
+      "archive_sidecar_matches": true,
+      "executable": {
+        "bytes": 48418216,
+        "sha256": "73cbef7f11680b8349ef5b465d002e404272cc6c06b0f95a86035b488b1844b9"
+      },
+      "executed_program": {
+        "begin": "2026-12-14T00:17:19.118589Z DEBUG execution{mode=\"table\"}:execution{mode=\"vdbe\"}: fsqlite_vdbe::statement: vdbe statement begin program_id=21 num_ops=31",
+        "done": "2026-12-14T00:17:21.421354Z DEBUG execution{mode=\"table\"}:execution{mode=\"vdbe\"}:vdbe_exec{opcode_count=500859 program_id=21 result_rows=50 elapsed_us=2302760}: fsqlite_vdbe::statement: vdbe statement done program_id=21 opcode_count=500859 result_rows=50 elapsed_us=2302760 outcome=Done",
+        "index_cursor_opened": false,
+        "log": "/tmp/br-645-read-reproduction/gnu-debug/stderr.log",
+        "log_bytes": 116712232,
+        "log_sha256": "672dfaf384d40bd9413469c767e05d52da2f05f80e78fff0512f99c2d5b76e5f",
+        "opcode_count": 500859,
+        "opened_cursors": [
+          {
+            "cursor_id": 0,
+            "root_page": 54
+          }
+        ],
+        "result_rows": 50,
+        "table_cursor_lines": [
+          "2026-12-14T00:17:19.118600Z DEBUG execution{mode=\"table\"}:execution{mode=\"vdbe\"}: fsqlite.fallback_decision: fallback decision telemetry trace_id=12 run_id=\"(none)\" scenario_id=\"(none)\" statement_fingerprint=vdbe-open-storage-cursor:0:54:valid_btree_page statement_kind=\"vdbe_open_cursor\" backend_identity=txn:parity_cert fallback_boundary=vdbe.open_cursor.valid_btree_page decision_reason=\"valid_btree_page\" certifying_mode=true strict_mode=false decision_outcome=\"real_backend_dispatch\" source_touchpoint=\"VdbeEngine::open_storage_cursor\" first_failure_diag=statement_kind=vdbe_open_cursor; fallback_boundary=vdbe.open_cursor.valid_btree_page; source_touchpoint=VdbeEngine::open_storage_cursor; decision_reason=valid_btree_page; cursor_id=0; root_page=54; writable=false; detail=pager transaction opened a valid B-tree page"
+        ],
+        "target": "gnu"
+      },
+      "version": "br 0.7.6"
+    },
+    "musl": {
+      "archive": {
+        "bytes": 20166826,
+        "name": "br-0.7.6-linux_musl_amd64.tar.gz",
+        "sha256": "28b89f8f26540a4c9e6242b3c9fc93bcdd89f4ec0b9c9792895028c53f5bf2bd",
+        "url": "https://github.com/Dicklesworthstone/beads_rust/releases/download/v0.7.6/br-0.7.6-linux_musl_amd64.tar.gz"
+      },
+      "archive_sidecar": "28b89f8f26540a4c9e6242b3c9fc93bcdd89f4ec0b9c9792895028c53f5bf2bd  br-0.7.6-linux_musl_amd64.tar.gz",
+      "archive_sidecar_matches": true,
+      "executable": {
+        "bytes": 47290264,
+        "sha256": "88fc6a78b01ddd5c256de086643df219b3aef6448574ae9199c492a1ec17f3f6"
+      },
+      "executed_program": {
+        "begin": "2026-12-14T00:17:23.565541Z DEBUG execution{mode=\"table\"}:execution{mode=\"vdbe\"}: fsqlite_vdbe::statement: vdbe statement begin program_id=21 num_ops=31",
+        "done": "2026-12-14T00:17:24.886364Z DEBUG execution{mode=\"table\"}:execution{mode=\"vdbe\"}:vdbe_exec{opcode_count=500859 program_id=21 result_rows=50 elapsed_us=1320820}: fsqlite_vdbe::statement: vdbe statement done program_id=21 opcode_count=500859 result_rows=50 elapsed_us=1320820 outcome=Done",
+        "index_cursor_opened": false,
+        "log": "/tmp/br-645-read-reproduction/musl-debug/stderr.log",
+        "log_bytes": 116712234,
+        "log_sha256": "cae3ec49d5154ac5e6f52e620379e89ec894c00c9562062991d22524b15d0312",
+        "opcode_count": 500859,
+        "opened_cursors": [
+          {
+            "cursor_id": 0,
+            "root_page": 54
+          }
+        ],
+        "result_rows": 50,
+        "table_cursor_lines": [
+          "2026-12-14T00:17:23.565551Z DEBUG execution{mode=\"table\"}:execution{mode=\"vdbe\"}: fsqlite.fallback_decision: fallback decision telemetry trace_id=12 run_id=\"(none)\" scenario_id=\"(none)\" statement_fingerprint=vdbe-open-storage-cursor:0:54:valid_btree_page statement_kind=\"vdbe_open_cursor\" backend_identity=txn:parity_cert fallback_boundary=vdbe.open_cursor.valid_btree_page decision_reason=\"valid_btree_page\" certifying_mode=true strict_mode=false decision_outcome=\"real_backend_dispatch\" source_touchpoint=\"VdbeEngine::open_storage_cursor\" first_failure_diag=statement_kind=vdbe_open_cursor; fallback_boundary=vdbe.open_cursor.valid_btree_page; source_touchpoint=VdbeEngine::open_storage_cursor; decision_reason=valid_btree_page; cursor_id=0; root_page=54; writable=false; detail=pager transaction opened a valid B-tree page"
+        ],
+        "target": "musl"
+      },
+      "version": "br 0.7.6"
+    }
+  },
+  "candidate_performance_qualified": false,
+  "cli_import_qualified": false,
+  "data_verification": "same database bytes as independently verified pre-read copy; no WAL frames or rollback journal",
+  "database_after": {
+    "bytes": 375758848,
+    "sha256": "263207156dbe7a16ce5f748fed9a8cf7701963b24db71c6be1b5961d9ac63136"
+  },
+  "database_before": {
+    "bytes": 375758848,
+    "sha256": "263207156dbe7a16ce5f748fed9a8cf7701963b24db71c6be1b5961d9ac63136"
+  },
+  "diagnostics": [
+    {
+      "arguments": [
+        "-v",
+        "show",
+        "probe-003e8",
+        "--json"
+      ],
+      "environment_policy": "PATH/LANG/LC_ALL/TZ only; fixed BEADS_DIR/NO_COLOR/RUST_LOG/XDG_CACHE_HOME; no HOME; RUST_LOG set to the recorded level",
+      "exit_code": 0,
+      "level": "info",
+      "payload_verified": true,
+      "slow_statement_lines": [
+        "2026-12-14T00:17:18.932464Z  INFO vdbe_exec{opcode_count=500859 program_id=21 result_rows=50 elapsed_us=551022}: fsqlite_vdbe::slow_query: slow vdbe statement program_id=21 opcode_count=500859 result_rows=50 elapsed_ms=551"
+      ],
+      "stderr": {
+        "bytes": 52425,
+        "sha256": "3b8ed01cc7d3236a1e7070f82bf9f1312a4d93dc0725b26913ec4da0ce7fd80b"
+      },
+      "stdout": {
+        "bytes": 80062,
+        "sha256": "ac4d8baca85b7cbe2365bc929094c8977975966e4c2ae9c5077b1b57f516cff4"
+      },
+      "target": "gnu",
+      "usage": {
+        "cpu_seconds": 1.089455,
+        "exit_code": 0,
+        "input_blocks": 94832,
+        "major_faults": 20,
+        "minor_faults": 1400,
+        "output_blocks": 0,
+        "peak_rss_bytes": 584540160,
+        "schema": "br.bounded-write-usage.v1",
+        "start_ns": 2083736106009,
+        "stop_ns": 2084866393726,
+        "system_seconds": 0.396849,
+        "terminating_signal": 0,
+        "user_seconds": 0.692606,
+        "wall_seconds": 1.130287717
+      },
+      "usage_receipt": {
+        "bytes": 338,
+        "sha256": "acf783424f601b3f6ca234596f63017b05a41a17c02b38f517adee4b56ccea7a"
+      }
+    },
+    {
+      "arguments": [
+        "-vv",
+        "show",
+        "probe-003e8",
+        "--json"
+      ],
+      "environment_policy": "PATH/LANG/LC_ALL/TZ only; fixed BEADS_DIR/NO_COLOR/RUST_LOG/XDG_CACHE_HOME; no HOME; RUST_LOG set to the recorded level",
+      "exit_code": 0,
+      "level": "debug",
+      "payload_verified": true,
+      "slow_statement_lines": [
+        "2026-12-14T00:17:21.421492Z  INFO execution{mode=\"table\"}:execution{mode=\"vdbe\"}:vdbe_exec{opcode_count=500859 program_id=21 result_rows=50 elapsed_us=2302760}: fsqlite_vdbe::slow_query: slow vdbe statement program_id=21 opcode_count=500859 result_rows=50 elapsed_ms=2302"
+      ],
+      "stderr": {
+        "bytes": 116712232,
+        "sha256": "672dfaf384d40bd9413469c767e05d52da2f05f80e78fff0512f99c2d5b76e5f"
+      },
+      "stdout": {
+        "bytes": 80062,
+        "sha256": "ac4d8baca85b7cbe2365bc929094c8977975966e4c2ae9c5077b1b57f516cff4"
+      },
+      "target": "gnu",
+      "usage": {
+        "cpu_seconds": 2.364236,
+        "exit_code": 0,
+        "input_blocks": 0,
+        "major_faults": 0,
+        "minor_faults": 1402,
+        "output_blocks": 0,
+        "peak_rss_bytes": 584601600,
+        "schema": "br.bounded-write-usage.v1",
+        "start_ns": 2084992634147,
+        "stop_ns": 2087357174725,
+        "system_seconds": 0.958923,
+        "terminating_signal": 0,
+        "user_seconds": 1.405313,
+        "wall_seconds": 2.364540578
+      },
+      "usage_receipt": {
+        "bytes": 333,
+        "sha256": "ad96623cfe351ef09888c67455a33a7252b00020d07ceed29bf17a98b0fe9647"
+      }
+    },
+    {
+      "arguments": [
+        "-v",
+        "show",
+        "probe-003e8",
+        "--json"
+      ],
+      "environment_policy": "PATH/LANG/LC_ALL/TZ only; fixed BEADS_DIR/NO_COLOR/RUST_LOG/XDG_CACHE_HOME; no HOME; RUST_LOG set to the recorded level",
+      "exit_code": 0,
+      "level": "info",
+      "payload_verified": true,
+      "slow_statement_lines": [
+        "2026-12-14T00:17:23.295590Z  INFO vdbe_exec{opcode_count=500859 program_id=21 result_rows=50 elapsed_us=798958}: fsqlite_vdbe::slow_query: slow vdbe statement program_id=21 opcode_count=500859 result_rows=50 elapsed_ms=798"
+      ],
+      "stderr": {
+        "bytes": 52394,
+        "sha256": "3bdb1ddb734093a253f832f8fbf904e6abc670186b63755e8af267a3b78abe20"
+      },
+      "stdout": {
+        "bytes": 80062,
+        "sha256": "ac4d8baca85b7cbe2365bc929094c8977975966e4c2ae9c5077b1b57f516cff4"
+      },
+      "target": "musl",
+      "usage": {
+        "cpu_seconds": 0.842774,
+        "exit_code": 0,
+        "input_blocks": 91536,
+        "major_faults": 21,
+        "minor_faults": 890,
+        "output_blocks": 0,
+        "peak_rss_bytes": 586395648,
+        "schema": "br.bounded-write-usage.v1",
+        "start_ns": 2088375820996,
+        "stop_ns": 2089253349537,
+        "system_seconds": 0.463864,
+        "terminating_signal": 0,
+        "user_seconds": 0.37891,
+        "wall_seconds": 0.877528541
+      },
+      "usage_receipt": {
+        "bytes": 337,
+        "sha256": "908bb2c5df7c0787c97620303ecfb58998c61499d3f535fc33d68fe04e37e876"
+      }
+    },
+    {
+      "arguments": [
+        "-vv",
+        "show",
+        "probe-003e8",
+        "--json"
+      ],
+      "environment_policy": "PATH/LANG/LC_ALL/TZ only; fixed BEADS_DIR/NO_COLOR/RUST_LOG/XDG_CACHE_HOME; no HOME; RUST_LOG set to the recorded level",
+      "exit_code": 0,
+      "level": "debug",
+      "payload_verified": true,
+      "slow_statement_lines": [
+        "2026-12-14T00:17:24.886368Z  INFO execution{mode=\"table\"}:execution{mode=\"vdbe\"}:vdbe_exec{opcode_count=500859 program_id=21 result_rows=50 elapsed_us=1320820}: fsqlite_vdbe::slow_query: slow vdbe statement program_id=21 opcode_count=500859 result_rows=50 elapsed_ms=1320"
+      ],
+      "stderr": {
+        "bytes": 116712234,
+        "sha256": "cae3ec49d5154ac5e6f52e620379e89ec894c00c9562062991d22524b15d0312"
+      },
+      "stdout": {
+        "bytes": 80062,
+        "sha256": "ac4d8baca85b7cbe2365bc929094c8977975966e4c2ae9c5077b1b57f516cff4"
+      },
+      "target": "musl",
+      "usage": {
+        "cpu_seconds": 1.354952,
+        "exit_code": 0,
+        "input_blocks": 0,
+        "major_faults": 0,
+        "minor_faults": 900,
+        "output_blocks": 0,
+        "peak_rss_bytes": 580861952,
+        "schema": "br.bounded-write-usage.v1",
+        "start_ns": 2089460808188,
+        "stop_ns": 2090816997460,
+        "system_seconds": 0.38038,
+        "terminating_signal": 0,
+        "user_seconds": 0.974572,
+        "wall_seconds": 1.356189272
+      },
+      "usage_receipt": {
+        "bytes": 332,
+        "sha256": "0106eda61a523a233161c69ca3900f1dd2b94195c0a3de61d394562daf31aa47"
+      }
+    }
+  ],
+  "fixture": {
+    "checkpoint": [
+      [
+        0,
+        0,
+        0
+      ]
+    ],
+    "cli_import_qualified": false,
+    "comment_bytes": 1500,
+    "comments": 100000,
+    "content_hash_algorithm": "v0.7.6 src/util/hash.rs, checked against all 200 CLI-imported source rows",
+    "corpus": {
+      "bytes": 160088985,
+      "sha256": "0c62334e3c02add22387fb277a9c3895447a4e43e41068f6f7b0f3a734965887"
+    },
+    "database": {
+      "bytes": 375758848,
+      "sha256": "263207156dbe7a16ce5f748fed9a8cf7701963b24db71c6be1b5961d9ac63136"
+    },
+    "issues": 2000,
+    "kind": "stock-SQLite-seeded synthetic read-path-only fixture",
+    "metadata_keys_updated": [
+      "jsonl_content_hash",
+      "jsonl_mtime",
+      "jsonl_size",
+      "jsonl_fast_witness",
+      "jsonl_row_hashes",
+      "jsonl_row_receipt_version",
+      "jsonl_unimported_source",
+      "needs_flush"
+    ],
+    "payload_verification": "all issues and comments checked independently before read-path execution",
+    "release_qualified": false,
+    "schema_ddl_preserved": true,
+    "schema_ddl_sha256": "af52bbff4ee4f6294a03058106f8cbb10377b64435d89c5a100cead2de1de23b",
+    "schema_source": "qualification/comment-baseline-full/n200/baseline/workspace/.beads",
+    "schema_version": 19,
+    "sqlite_version": "3.53.1"
+  },
+  "jsonl_unchanged": true,
+  "proof_class": "released-binary defect reproduction on a stock-SQLite-seeded fixture",
+  "raw_retention": "Large raw files were retained in the session only; these transient paths are provenance, not permanent availability.",
+  "release_qualified": false,
+  "schema": "br.gh645.baseline-read-proof.v1",
+  "source": {
+    "cargo_lock_sha256": "8a76cfce311bfcbd53976b5326a28dfc336e893d4d217cc82dbfdea7521aaa1e",
+    "commit": "ad4212f562ca59864946b8620c1361f0933ee4a8",
+    "engine_versions": {
+      "fsqlite": "0.4.10",
+      "fsqlite-ast": "0.4.10",
+      "fsqlite-btree": "0.4.10",
+      "fsqlite-core": "0.4.10",
+      "fsqlite-error": "0.4.10",
+      "fsqlite-ext-fts5": "0.4.10",
+      "fsqlite-ext-icu": "0.4.10",
+      "fsqlite-ext-json": "0.4.10",
+      "fsqlite-ext-misc": "0.4.10",
+      "fsqlite-ext-rtree": "0.4.10",
+      "fsqlite-func": "0.4.10",
+      "fsqlite-mvcc": "0.4.10",
+      "fsqlite-observability": "0.4.10",
+      "fsqlite-pager": "0.4.10",
+      "fsqlite-parser": "0.4.10",
+      "fsqlite-planner": "0.4.10",
+      "fsqlite-types": "0.4.10",
+      "fsqlite-vdbe": "0.4.10",
+      "fsqlite-vfs": "0.4.10",
+      "fsqlite-wal": "0.4.10"
+    },
+    "release": "https://github.com/Dicklesworthstone/beads_rust/releases/tag/v0.7.6",
+    "repository": "https://github.com/Dicklesworthstone/beads_rust",
+    "tag": "v0.7.6",
+    "tag_object": "0cef79b3b35479d9c2a7bf4c7b762b781344bddf"
+  },
+  "sqlite_master_roots": {
+    "comments": 54,
+    "idx_comments_issue": 5074
+  },
+  "wal_after": {
+    "bytes": 0,
+    "exists": false,
+    "frames": 0
+  },
+  "wal_before": {
+    "bytes": 0,
+    "exists": false,
+    "frames": 0
+  }
+}

@@ -1,0 +1,636 @@
+{
+  "observed_at_utc": "2026-12-14T00:38:55.434919+00:00",
+  "source_kind": "official crates.io sparse registry index",
+  "finding": "No published facade/core/VDBE 0.4.11 entry; only a VFS-only 0.4.11 entry exists. This does not supply the planner correction as a complete engine family.",
+  "checks": [
+    {
+      "crate": "fsqlite",
+      "index_url": "https://index.crates.io/fs/ql/fsqlite",
+      "index_response_sha256": "82bd75fb10b0d68aa34ae5743d2d043d6c1c1815bbcf4b4de9e3f5041ac35fe0",
+      "versions": [
+        {
+          "version": "0.4.10",
+          "published_in_index": true,
+          "yanked": false,
+          "crate_checksum": "320c4c2f02197d82fca24ca3d26998126196008b9312431c4c95f7361b75b545",
+          "engine_dependencies": [
+            {
+              "name": "fsqlite-ast",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ast",
+              "req": "^0.4.10",
+              "kind": "dev"
+            },
+            {
+              "name": "fsqlite-core",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-error",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-fts3",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-fts5",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-icu",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-json",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-misc",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-rtree",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-session",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-func",
+              "req": "^0.4.10",
+              "kind": "dev"
+            },
+            {
+              "name": "fsqlite-pager",
+              "req": "^0.4.10",
+              "kind": "dev"
+            },
+            {
+              "name": "fsqlite-parser",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-types",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-vfs",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-wal",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-wal",
+              "req": "^0.4.10",
+              "kind": "dev"
+            }
+          ]
+        },
+        {
+          "version": "0.4.11",
+          "published_in_index": false
+        },
+        {
+          "version": "0.4.12",
+          "published_in_index": true,
+          "yanked": false,
+          "crate_checksum": "7c2f6ddf3f95dbee0610e07ddfd21b47811aca84449dd7cf68dd00ff0bf79c86",
+          "engine_dependencies": [
+            {
+              "name": "fsqlite-ast",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ast",
+              "req": "^0.4.12",
+              "kind": "dev"
+            },
+            {
+              "name": "fsqlite-core",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-error",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-fts3",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-fts5",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-icu",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-json",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-misc",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-rtree",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-session",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-func",
+              "req": "^0.4.12",
+              "kind": "dev"
+            },
+            {
+              "name": "fsqlite-pager",
+              "req": "^0.4.12",
+              "kind": "dev"
+            },
+            {
+              "name": "fsqlite-parser",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-types",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-vfs",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-wal",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-wal",
+              "req": "^0.4.12",
+              "kind": "dev"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "crate": "fsqlite-core",
+      "index_url": "https://index.crates.io/fs/ql/fsqlite-core",
+      "index_response_sha256": "2c45939fd8ab9ea63338b11d3de8388409767fd6c11aefb35192207134f4b422",
+      "versions": [
+        {
+          "version": "0.4.10",
+          "published_in_index": true,
+          "yanked": false,
+          "crate_checksum": "52406b432896b3acadb5d7f70a1b9624e7f9e21a93c8d6e8891bb29bdcafbc96",
+          "engine_dependencies": [
+            {
+              "name": "fsqlite-ast",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-btree",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-error",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-fts5",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-icu",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-json",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-misc",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-rtree",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-func",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-mvcc",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-observability",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-pager",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-parser",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-planner",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-types",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-vdbe",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-vfs",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-wal",
+              "req": "^0.4.10",
+              "kind": "normal"
+            }
+          ]
+        },
+        {
+          "version": "0.4.11",
+          "published_in_index": false
+        },
+        {
+          "version": "0.4.12",
+          "published_in_index": true,
+          "yanked": false,
+          "crate_checksum": "41ec822e88fe85923051e0778fe204ce07441fa1b7e2f79f490acbbcde023e1f",
+          "engine_dependencies": [
+            {
+              "name": "fsqlite-ast",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-btree",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-error",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-fts5",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-icu",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-json",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-misc",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-ext-rtree",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-func",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-mvcc",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-observability",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-pager",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-parser",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-planner",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-types",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-vdbe",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-vfs",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-wal",
+              "req": "^0.4.12",
+              "kind": "normal"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "crate": "fsqlite-vdbe",
+      "index_url": "https://index.crates.io/fs/ql/fsqlite-vdbe",
+      "index_response_sha256": "f797001c0cca97d955437475e5638a9d9f6e1926bc9b0d26650f880a751e95fe",
+      "versions": [
+        {
+          "version": "0.4.10",
+          "published_in_index": true,
+          "yanked": false,
+          "crate_checksum": "bd21dec3a1db7377925cf8739ac8fda0ad2d684d217327e272ab68cfce7049ee",
+          "engine_dependencies": [
+            {
+              "name": "fsqlite-ast",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-btree",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-error",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-func",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-mvcc",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-observability",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-pager",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-parser",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-types",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-vfs",
+              "req": "^0.4.10",
+              "kind": "dev"
+            },
+            {
+              "name": "fsqlite-wal",
+              "req": "^0.4.10",
+              "kind": "normal"
+            }
+          ]
+        },
+        {
+          "version": "0.4.11",
+          "published_in_index": false
+        },
+        {
+          "version": "0.4.12",
+          "published_in_index": true,
+          "yanked": false,
+          "crate_checksum": "24e33f9c138048585e01ed85b99eceb3142c00c4448b7f5e4f53ab764d87d0cd",
+          "engine_dependencies": [
+            {
+              "name": "fsqlite-ast",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-btree",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-error",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-func",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-mvcc",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-observability",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-pager",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-parser",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-types",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-vfs",
+              "req": "^0.4.12",
+              "kind": "dev"
+            },
+            {
+              "name": "fsqlite-wal",
+              "req": "^0.4.12",
+              "kind": "normal"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "crate": "fsqlite-vfs",
+      "index_url": "https://index.crates.io/fs/ql/fsqlite-vfs",
+      "index_response_sha256": "e2e72b2b5c5c6a4936107686d1911b7665b9c9958417e0e555cfdcfabd317904",
+      "versions": [
+        {
+          "version": "0.4.10",
+          "published_in_index": true,
+          "yanked": false,
+          "crate_checksum": "7e4245af23ec38fc3fc3765404c931c391ade4e5f45f7957779990f6d7fe2755",
+          "engine_dependencies": [
+            {
+              "name": "fsqlite-error",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-observability",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-types",
+              "req": "^0.4.10",
+              "kind": "normal"
+            }
+          ]
+        },
+        {
+          "version": "0.4.11",
+          "published_in_index": true,
+          "yanked": false,
+          "crate_checksum": "59c216c9e9b6dc546f972c054579b77e9b2191a15594653ea53073e2695e7391",
+          "engine_dependencies": [
+            {
+              "name": "fsqlite-error",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-observability",
+              "req": "^0.4.10",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-types",
+              "req": "^0.4.10",
+              "kind": "normal"
+            }
+          ]
+        },
+        {
+          "version": "0.4.12",
+          "published_in_index": true,
+          "yanked": false,
+          "crate_checksum": "1d69b373b442a8d20af7f34b4b5ed55d67f2845a8da359feaa58dcf27688c45a",
+          "engine_dependencies": [
+            {
+              "name": "fsqlite-error",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-observability",
+              "req": "^0.4.12",
+              "kind": "normal"
+            },
+            {
+              "name": "fsqlite-types",
+              "req": "^0.4.12",
+              "kind": "normal"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "known_br_0_4_12_rejection": "https://github.com/Dicklesworthstone/beads_rust/issues/561",
+  "release_qualified": false
+}

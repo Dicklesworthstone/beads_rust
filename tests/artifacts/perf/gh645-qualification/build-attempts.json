@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "qualification_date": "2026-12-13",
+  "qualification_timezone": "America/New_York",
+  "release_qualified": false,
+  "verdict": "NO-GO: no candidate binary or executed candidate runtime/performance qualification",
+  "compiler": "rustc 1.100.0-nightly (908501772 2026-08-30)",
+  "toolchain": "nightly-2026-08-31",
+  "host": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "rch_available": false,
+  "no_github_actions_dispatched": true,
+  "log_scope": "Hashes and decisive diagnostics are committed here. Full logs remain in the original session evidence directory; they are not included in this Git evidence pack.",
+  "cause_note": "Dependency compiler processes were killed under observed shared-host memory/disk pressure. No application-source compiler diagnostic was produced; SIGKILL alone does not prove a particular kernel cause.",
+  "attempts": [
+    {
+      "id": "main-check-3-jobs",
+      "source_base": "ce6872c9f2ff188e19338cafca3b0ecf876250fe",
+      "source_note": "Includes comment regression work. Application compilation was never reached; this is not a build of a frozen final candidate.",
+      "cargo_lock_sha256": "a74f563d51916a1db714be19d76fd14766144e96b4d94ee59fd4354f1dcb5d9d",
+      "command": "cargo check --locked --all-targets",
+      "environment_overrides": {
+        "CARGO_BUILD_JOBS": "3",
+        "CARGO_PROFILE_DEV_DEBUG": "0"
+      },
+      "observed_exit_code": 101,
+      "failed_crate": "asupersync",
+      "failed_crate_version": "0.6.2",
+      "diagnostic": "error: could not compile `asupersync` (lib)",
+      "rustc_termination": "signal: 9, SIGKILL: kill",
+      "application_compiled": false,
+      "runtime_tests_executed": false,
+      "retained_log_name": "check-all-targets.log",
+      "retained_log_sha256": "36b2f07911b50eb7f3da10eebdc7cf97d8cebfab12f2c7f723f3013ddafc2d0f",
+      "retained_log_bytes": 46802
+    },
+    {
+      "id": "main-check-1-job",
+      "source_base": "ce6872c9f2ff188e19338cafca3b0ecf876250fe",
+      "source_note": "Includes comment regression work. Application compilation was never reached; this is not a build of a frozen final candidate.",
+      "cargo_lock_sha256": "a74f563d51916a1db714be19d76fd14766144e96b4d94ee59fd4354f1dcb5d9d",
+      "command": "cargo check --locked --all-targets",
+      "environment_overrides": {
+        "CARGO_BUILD_JOBS": "1",
+        "CARGO_PROFILE_DEV_DEBUG": "0"
+      },
+      "observed_exit_code": 101,
+      "failed_crate": "asupersync",
+      "failed_crate_version": "0.6.2",
+      "diagnostic": "error: could not compile `asupersync` (lib)",
+      "rustc_termination": "signal: 9, SIGKILL: kill",
+      "application_compiled": false,
+      "runtime_tests_executed": false,
+      "retained_log_name": "check-all-targets-one-job.log",
+      "retained_log_sha256": "676536b7eb9f248b7870a491b5f488fcd657662202aa42c519da6b7593eb7e45",
+      "retained_log_bytes": 21253
+    },
+    {
+      "id": "main-release-1-job",
+      "source_base": "ce6872c9f2ff188e19338cafca3b0ecf876250fe",
+      "source_note": "Includes comment regression work. Application compilation was never reached; this is not a build of a frozen final candidate.",
+      "cargo_lock_sha256": "a74f563d51916a1db714be19d76fd14766144e96b4d94ee59fd4354f1dcb5d9d",
+      "command": "cargo build --locked --release --bins",
+      "environment_overrides": {
+        "CARGO_BUILD_JOBS": "1",
+        "CARGO_PROFILE_RELEASE_OPT_LEVEL": "3"
+      },
+      "observed_exit_code": 101,
+      "failed_crate": "asupersync",
+      "failed_crate_version": "0.6.2",
+      "diagnostic": "error: could not compile `asupersync` (lib)",
+      "rustc_termination": "signal: 9, SIGKILL: kill",
+      "application_compiled": false,
+      "runtime_tests_executed": false,
+      "retained_log_name": "build-release-one-job.log",
+      "retained_log_sha256": "57cc878a6391f869e07c5608308a86bd6ebaafc6fe95811f532f9ccb5a334ec4",
+      "retained_log_bytes": 27024
+    },
+    {
+      "id": "v076-candidate-release-1-job",
+      "source_base": "ad4212f562ca59864946b8620c1361f0933ee4a8",
+      "source_note": "Includes comment regression work. Application compilation was never reached; this is not a build of a frozen final candidate.",
+      "cargo_lock_sha256": "8a76cfce311bfcbd53976b5326a28dfc336e893d4d217cc82dbfdea7521aaa1e",
+      "command": "cargo build --locked --release --bin br",
+      "environment_overrides": {
+        "CARGO_BUILD_JOBS": "1",
+        "CARGO_PROFILE_RELEASE_OPT_LEVEL": "3",
+        "CARGO_TARGET_DIR": "/tmp/br-645-candidate-target"
+      },
+      "observed_exit_code": 101,
+      "failed_crate": "jiff",
+      "failed_crate_version": "0.2.35",
+      "diagnostic": "error: could not compile `jiff` (lib)",
+      "rustc_termination": "signal: 9, SIGKILL: kill",
+      "application_compiled": false,
+      "runtime_tests_executed": false,
+      "retained_log_name": "narrow-build-release-one-job.log",
+      "retained_log_sha256": "d1e864dee5ed37c08a2e30b7605742014ce6889e908a6b7f0b87d76134d50361",
+      "retained_log_bytes": 4528
+    },
+    {
+      "id": "v076-candidate-release-serial-compiler",
+      "source_base": "ad4212f562ca59864946b8620c1361f0933ee4a8",
+      "source_note": "Includes comment regression work. Application compilation was never reached; this is not a build of a frozen final candidate.",
+      "cargo_lock_sha256": "8a76cfce311bfcbd53976b5326a28dfc336e893d4d217cc82dbfdea7521aaa1e",
+      "command": "cargo build --locked --release --bin br",
+      "environment_overrides": {
+        "CARGO_BUILD_JOBS": "1",
+        "CARGO_PROFILE_RELEASE_OPT_LEVEL": "3",
+        "CARGO_TARGET_DIR": "/tmp/br-645-candidate-target",
+        "RUSTFLAGS": "-Z unstable-options --jobs-frontend=1 --jobs-backend=1"
+      },
+      "observed_exit_code": 101,
+      "failed_crate": "asupersync",
+      "failed_crate_version": "0.5.0",
+      "diagnostic": "error: could not compile `asupersync` (lib)",
+      "rustc_termination": "signal: 9, SIGKILL: kill",
+      "application_compiled": false,
+      "runtime_tests_executed": false,
+      "retained_log_name": "narrow-build-serial-compiler.log",
+      "retained_log_sha256": "61c404a3224d612b8606fe4037354a296065c758364321273d3fbb4070c39a07",
+      "retained_log_bytes": 23809
+    }
+  ],
+  "narrow_candidate": {
+    "base": "ad4212f562ca59864946b8620c1361f0933ee4a8",
+    "engine": "fsqlite 0.4.10",
+    "schema": 19,
+    "protected_files_sha256": {
+      "Cargo.toml": "357b1cfade78d12dc2917099ba26456ef1de77d89b7d1955c9d3cd82fd90c453",
+      "Cargo.lock": "8a76cfce311bfcbd53976b5326a28dfc336e893d4d217cc82dbfdea7521aaa1e",
+      "src/storage/schema.rs": "c4724cf81fdbed10077a445cae6fdbc70fe2f7ce8f5feb9f232dea454fb03072",
+      "rust-toolchain.toml": "6b42b786db58642d173380292dc24d3600d24ed1fc651a3d4a50cec9dc1b17bf"
+    },
+    "patch_filename": "v076-comment-lookup-final-candidate.patch",
+    "patch_sha256": "fa8bf6e2d038f64e1ffe60ff8a65cec649bdf11470feaa572dd1eb9814b4a830",
+    "patch_reviewed": true,
+    "patch_runtime_tested": false,
+    "package_version_changed": false
+  },
+  "checks_completed": [
+    "cargo fmt --all -- --check on main",
+    "pinned rustfmt --check on candidate sqlite.rs",
+    "git diff --check on both worktrees",
+    "git apply --check --cached of final patch against untouched v0.7.6 index",
+    "python3 tests/test_fsqlite_family_gate.py: 9 tests passed"
+  ],
+  "checks_not_completed": [
+    "cargo check --locked --all-targets",
+    "cargo clippy --locked --all-targets -- -D warnings",
+    "candidate release build",
+    "new Rust regression tests",
+    "candidate paired CLI performance and preservation",
+    "release migration/recovery/concurrency/platform gates"
+  ]
+}

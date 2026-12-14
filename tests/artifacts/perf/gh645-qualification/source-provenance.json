@@ -1,0 +1,129 @@
+{
+  "source_commit": "ce6872c9f2ff188e19338cafca3b0ecf876250fe",
+  "source_tree": "9baf8264a2e84de5913bf879317e389b69d5a4c9",
+  "cargo_lock_sha256": "a74f563d51916a1db714be19d76fd14766144e96b4d94ee59fd4354f1dcb5d9d",
+  "cargo_manifest_sha256": "9492eb9168cc000bc87404b5e15a9d32c74e5d3a35d06936d7c116b3e3d0a35f",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "machine": "x86_64",
+  "engine_family": [
+    {
+      "name": "asupersync",
+      "version": "0.6.2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-ast",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-btree",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-core",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-error",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-ext-fts5",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-ext-icu",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-ext-json",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-ext-misc",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-ext-rtree",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-func",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-mvcc",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-observability",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-pager",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-parser",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-planner",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-types",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-vdbe",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-vfs",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "name": "fsqlite-wal",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+  ],
+  "baseline": {
+    "baseline": {
+      "binary_sha256": "88fc6a78b01ddd5c256de086643df219b3aef6448574ae9199c492a1ec17f3f6",
+      "archive_sha256": {
+        "br-0.7.6-linux_musl_amd64.tar.gz": "28b89f8f26540a4c9e6242b3c9fc93bcdd89f4ec0b9c9792895028c53f5bf2bd"
+      }
+    },
+    "baseline-gnu": {
+      "binary_sha256": "73cbef7f11680b8349ef5b465d002e404272cc6c06b0f95a86035b488b1844b9",
+      "archive_sha256": {
+        "br-0.7.6-linux_amd64.tar.gz": "56baae2df5e7cc6f6537e05fd5f560192a9d5ceb02659c61b10b9610b45eb3ef"
+      }
+    }
+  }
+}
