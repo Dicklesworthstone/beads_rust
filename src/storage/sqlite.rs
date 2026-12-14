@@ -36540,6 +36540,197 @@ required_fields:
         assert_eq!(comments[1].author, "bob");
     }
 
+    fn seed_comment_lookup_regression(db_path: &Path) {
+        let mut storage = SqliteStorage::open(db_path).unwrap();
+        let created_at = Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+        for id in [
+            "bd-645-0",
+            "bd-645-a",
+            "bd-645-a-suffix",
+            "bd-645-empty",
+            "bd-645-z",
+        ] {
+            let issue = make_issue(id, id, Status::Open, 2, None, created_at, None);
+            storage.create_issue(&issue, "tester").unwrap();
+        }
+        storage.conn.execute("BEGIN IMMEDIATE").unwrap();
+        let insert = storage
+            .conn
+            .prepare(
+                "INSERT INTO comments (id, issue_id, author, text, created_at)
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .unwrap();
+        let unrelated_text = "x".repeat(1_500);
+        for (index, issue_id) in ["bd-645-0", "bd-645-a-suffix", "bd-645-z"]
+            .into_iter()
+            .cycle()
+            .take(512)
+            .enumerate()
+        {
+            insert
+                .execute_with_params(&[
+                    SqliteValue::from(1_000 + i64::try_from(index).unwrap()),
+                    SqliteValue::from(issue_id),
+                    SqliteValue::from("unrelated"),
+                    SqliteValue::from(unrelated_text.as_str()),
+                    SqliteValue::from("2026-11-01T00:00:00Z"),
+                ])
+                .unwrap();
+        }
+        // Neither insertion order nor rowid order is the required order;
+        // equal timestamps must still use the numeric comment ID as a tie-break.
+        for (id, text, created_at) in [
+            (30, "later tie", "2026-11-02T00:00:00Z"),
+            (90, "last: \u{03a9}\n'quoted'", "2026-11-03T00:00:00Z"),
+            (10, "earlier tie", "2026-11-02T00:00:00Z"),
+            (40, "first", "2026-11-01T00:00:00Z"),
+        ] {
+            insert
+                .execute_with_params(&[
+                    SqliteValue::from(id),
+                    SqliteValue::from("bd-645-a"),
+                    SqliteValue::from("tester"),
+                    SqliteValue::from(text),
+                    SqliteValue::from(created_at),
+                ])
+                .unwrap();
+        }
+        drop(insert);
+        storage.conn.execute("COMMIT").unwrap();
+    }
+
+    fn comment_lookup_uses_issue_index(program: &[Row]) -> bool {
+        // Inspect the compiled bytecode, not EXPLAIN QUERY PLAN's description.
+        // Bind parameters legitimately keep a Rewind fallback for incompatible
+        // storage classes, so banning every Rewind would reject the fixed plan.
+        program.iter().any(|open| {
+            let cursor = open.get(2).and_then(SqliteValue::as_integer);
+            open.get(1).and_then(SqliteValue::as_text) == Some("OpenRead")
+                && open
+                    .get(5)
+                    .and_then(SqliteValue::as_text)
+                    .is_some_and(|p4| p4.contains("idx_comments_issue"))
+                && cursor.is_some()
+                && program.iter().any(|seek| {
+                    seek.get(1).and_then(SqliteValue::as_text) == Some("SeekGE")
+                        && seek.get(2).and_then(SqliteValue::as_integer) == cursor
+                })
+        })
+    }
+
+    #[test]
+    fn get_comments_seeks_issue_index_with_order_by_regression_645() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("comment-lookup.db");
+        seed_comment_lookup_regression(&db_path);
+
+        for read_only in [false, true] {
+            let storage = if read_only {
+                SqliteStorage::open_current_read_only(&db_path)
+                    .unwrap()
+                    .expect("current-schema read-only open")
+            } else {
+                SqliteStorage::open(&db_path).unwrap()
+            };
+            let (comments, statements) = crate::franken_sync::statement_log::capture(|| {
+                storage.get_comments("bd-645-a").unwrap()
+            });
+            assert_eq!(statements.len(), 1, "capture the actual comment query");
+            let program = storage
+                .conn
+                .query(&format!("EXPLAIN {}", statements[0]))
+                .unwrap();
+            assert!(
+                comment_lookup_uses_issue_index(&program),
+                "GH #645: comment lookup must seek idx_comments_issue, read_only={read_only}: {program:?}"
+            );
+            assert_eq!(
+                comments
+                    .iter()
+                    .map(|comment| comment.id)
+                    .collect::<Vec<_>>(),
+                [40, 10, 30, 90]
+            );
+            assert_eq!(
+                comments
+                    .iter()
+                    .map(|comment| comment.body.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "first",
+                    "earlier tie",
+                    "later tie",
+                    "last: \u{03a9}\n'quoted'"
+                ]
+            );
+            assert!(
+                comments
+                    .iter()
+                    .all(|comment| comment.issue_id == "bd-645-a")
+            );
+            assert!(storage.get_comments("bd-645-empty").unwrap().is_empty());
+            assert!(storage.get_comments("bd-645-absent").unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn get_comments_index_reduces_actual_page_accesses_regression_645() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("comment-lookup-control.db");
+        seed_comment_lookup_regression(&db_path);
+        let storage = SqliteStorage::open(&db_path).unwrap();
+        let accesses = || {
+            storage
+                .conn
+                .as_async()
+                .memory_stats()
+                .unwrap()
+                .page_cache
+                .total_accesses()
+        };
+
+        let before = accesses();
+        let indexed = storage.get_comments("bd-645-a").unwrap();
+        let indexed_accesses = accesses() - before;
+
+        // A plan alone is insufficient: the engine has previously explained
+        // an index while executing a bound query as a scan. Removing the index
+        // from this private fixture keeps the exact production query and rows
+        // and provides a positive full-scan control. Count logical cache
+        // accesses (hits + misses), so warming the cache cannot hide a scan.
+        storage
+            .conn
+            .execute("DROP INDEX idx_comments_issue")
+            .unwrap();
+        let before = accesses();
+        let (scanned, statements) = crate::franken_sync::statement_log::capture(|| {
+            storage.get_comments("bd-645-a").unwrap()
+        });
+        let scanned_accesses = accesses() - before;
+        assert_eq!(
+            scanned, indexed,
+            "index use must not change comment results"
+        );
+        assert_eq!(statements.len(), 1);
+        let scan_program = storage
+            .conn
+            .query(&format!("EXPLAIN {}", statements[0]))
+            .unwrap();
+        assert!(
+            !comment_lookup_uses_issue_index(&scan_program),
+            "the negative plan control must lose its index seek"
+        );
+        assert!(
+            scanned_accesses > 0,
+            "the scan control must exercise the pager"
+        );
+        assert!(
+            indexed_accesses < scanned_accesses / 4,
+            "GH #645: four matching comments among 512 unrelated comments must use less than a quarter of full-scan page accesses; indexed={indexed_accesses}, scan={scanned_accesses}"
+        );
+    }
+
     #[test]
     fn test_get_comments_errors_on_invalid_timestamp() {
         let mut storage = SqliteStorage::open_memory().unwrap();

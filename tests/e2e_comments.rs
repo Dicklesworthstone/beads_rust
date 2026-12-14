@@ -867,6 +867,83 @@ fn e2e_comments_add_multiple_verify_order() {
     assert_eq!(texts[2], "Third comment");
 }
 
+#[test]
+fn e2e_comments_list_and_multi_show_preserve_scope_and_total_order_645() {
+    let workspace = BrWorkspace::new();
+    let init = run_br(&workspace, ["init", "--prefix", "lookup"], "init");
+    assert!(init.status.success(), "init failed: {}", init.stderr);
+    let ids = ["lookup-a111", "lookup-b222", "lookup-c333"];
+    let mut issues: Vec<Value> = ids
+        .iter()
+        .map(|id| {
+            serde_json::json!({
+                "id": id, "title": id, "status": "open", "priority": 2,
+                "issue_type": "task", "created_at": "2026-11-01T00:00:00Z",
+                "updated_at": "2026-11-03T00:00:00Z", "comments": []
+            })
+        })
+        .collect();
+    issues[0]["comments"] = serde_json::json!([
+        {"id": 30, "issue_id": ids[0], "author": "alice", "text": "later tie",
+         "created_at": "2026-11-02T00:00:00Z"},
+        {"id": 90, "issue_id": ids[0], "author": "bob", "text": "last",
+         "created_at": "2026-11-03T00:00:00Z"},
+        {"id": 10, "issue_id": ids[0], "author": "alice", "text": "earlier tie",
+         "created_at": "2026-11-02T00:00:00Z"},
+        {"id": 40, "issue_id": ids[0], "author": "bob", "text": "first",
+         "created_at": "2026-11-01T00:00:00Z"}
+    ]);
+    issues[1]["comments"] = serde_json::json!([
+        {"id": 50, "issue_id": ids[1], "author": "other", "text": "other issue",
+         "created_at": "2026-11-01T00:00:00Z"}
+    ]);
+    let mut jsonl = Vec::new();
+    for issue in &issues {
+        serde_json::to_writer(&mut jsonl, issue).unwrap();
+        jsonl.push(b'\n');
+    }
+    std::fs::write(workspace.root.join(".beads/issues.jsonl"), jsonl).unwrap();
+    let import = run_br(
+        &workspace,
+        ["sync", "--import-only", "--force"],
+        "import_ordered_fixture",
+    );
+    assert!(import.status.success(), "import failed: {}", import.stderr);
+
+    let listed = successful_json(&run_br(
+        &workspace,
+        ["comments", "list", ids[0], "--json"],
+        "list_target_comments",
+    ));
+    let comments = listed.as_array().expect("comment list");
+    let actual_ids: Vec<i64> = comments
+        .iter()
+        .map(|comment| comment["id"].as_i64().expect("comment id"))
+        .collect();
+    assert_eq!(actual_ids, [40, 10, 30, 90]);
+    assert!(comments.iter().all(|comment| comment["issue_id"] == ids[0]));
+
+    let shown = successful_json(&run_br(
+        &workspace,
+        ["show", ids[1], ids[0], ids[2], "--json"],
+        "show_multiple_issues",
+    ));
+    assert_eq!(shown.as_array().expect("show array").len(), 3);
+    assert_eq!(shown[0]["id"], ids[1]);
+    assert_eq!(shown[0]["comments"][0]["id"], 50);
+    assert_eq!(shown[0]["comments"].as_array().unwrap().len(), 1);
+    assert_eq!(shown[1]["id"], ids[0]);
+    assert_eq!(shown[1]["comments"], listed);
+    assert_eq!(shown[2]["id"], ids[2]);
+    assert!(shown[2].get("comments").is_none());
+    let empty = successful_json(&run_br(
+        &workspace,
+        ["comments", "list", ids[2], "--json"],
+        "list_empty_comments",
+    ));
+    assert_eq!(empty, serde_json::json!([]));
+}
+
 /// Test 3: List comments with --json, validate structure
 #[test]
 fn e2e_comments_list_json_structure() {
