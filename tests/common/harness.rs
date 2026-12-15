@@ -613,7 +613,7 @@ fn collect_file_tree(root: &Path) -> Vec<FileEntry> {
             let metadata = entry.metadata().ok();
             entries.push(FileEntry {
                 path: rel_str,
-                size: metadata.as_ref().map_or(0, std::fs::Metadata::len),
+                size: metadata.as_ref().map_or(0, walkdir::Metadata::len),
                 is_dir: entry.file_type().is_dir(),
             });
         }

@@ -2217,7 +2217,7 @@ fn snapshot_workspace(root: &Path) -> HashMap<String, FileFingerprint> {
             }
             let metadata = entry.metadata().ok();
             let is_dir = entry.file_type().is_dir();
-            let size = metadata.as_ref().map_or(0, std::fs::Metadata::len);
+            let size = metadata.as_ref().map_or(0, walkdir::Metadata::len);
             let modified = metadata.and_then(|m| m.modified().ok());
             entries.insert(
                 rel_str,
