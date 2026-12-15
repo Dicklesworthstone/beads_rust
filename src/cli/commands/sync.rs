@@ -3912,6 +3912,19 @@ fn execute_import(
                     "JSONL is current, skipping import"
                 );
 
+                // Companion workflow history (for example peer gate reports)
+                // can extend or diverge without changing the issues.jsonl row
+                // anchor. Observe the companion even when issues.jsonl itself
+                // is byte-identical (#602).
+                if crate::portable_history::sidecar_path(jsonl_path).try_exists()? {
+                    crate::portable_history::preflight_import(jsonl_path)?;
+                    let history_warnings =
+                        crate::portable_history::replay_after_import(storage, jsonl_path)?;
+                    for warning in &history_warnings {
+                        warn!(warning = %warning, "Workflow history coverage is incomplete");
+                    }
+                }
+
                 crate::sync::verify_jsonl_source_snapshot_current(source, jsonl_authority)?;
                 if use_json {
                     let result = ImportResultOutput {

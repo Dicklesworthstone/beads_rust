@@ -487,8 +487,9 @@ pub fn replay_after_import(storage: &mut SqliteStorage, jsonl: &Path) -> Result<
         storage.restore_portable_history(&selection.history)?
     };
 
+    let previous_warnings = stored_warnings(storage)?;
     let mut warnings = union(
-        stored_warnings(storage)?,
+        previous_warnings.clone(),
         &used_warnings(&newest_first, &selection.used),
     );
     // Rows the database now holds at the JSONL anchor but that no evidence
@@ -517,7 +518,9 @@ pub fn replay_after_import(storage: &mut SqliteStorage, jsonl: &Path) -> Result<
             "Workflow history not replayed for rows kept at their local revision"
         );
     }
-    storage.set_metadata(WARNINGS_KEY, &serde_json::to_string(&warnings)?)?;
+    if warnings != previous_warnings {
+        storage.set_metadata(WARNINGS_KEY, &serde_json::to_string(&warnings)?)?;
+    }
     Ok(warnings)
 }
 

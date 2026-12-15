@@ -3830,7 +3830,7 @@ fn assert_class_claim_and_close_guards(workspace: &BrWorkspace, bug: &str, block
             "class-claimant",
             "--json",
         ],
-        "VALIDATION_FAILED",
+        "CLAIM_CONFLICT",
         None,
     );
     class_cli(workspace, &["update", bug, "--status", "in_progress"]);
@@ -6158,7 +6158,7 @@ fn independent_gate_workspace(policy: &str) -> (BrWorkspace, String) {
     (workspace, id)
 }
 
-fn independent_gate_refusal(workspace: &BrWorkspace, args: &[&str]) {
+fn independent_gate_refusal_with_code(workspace: &BrWorkspace, args: &[&str], expected_code: &str) {
     let before = prerequisite_database_state(workspace);
     let history_path = workspace.root.join(".beads/issues.history.jsonl");
     let history_before = fs::read(&history_path).ok();
@@ -6167,9 +6167,13 @@ fn independent_gate_refusal(workspace: &BrWorkspace, args: &[&str]) {
     let run = run_br(workspace, args, "independent_gate_refused");
     assert_eq!(run.status.code(), Some(4), "{run:?}");
     let error: Value = serde_json::from_str(&run.stdout).unwrap();
-    assert_eq!(error["error"]["code"], "POLICY_VIOLATION", "{run:?}");
+    assert_eq!(error["error"]["code"], expected_code, "{run:?}");
     assert_eq!(prerequisite_database_state(workspace), before);
     assert_eq!(fs::read(history_path).ok(), history_before);
+}
+
+fn independent_gate_refusal(workspace: &BrWorkspace, args: &[&str]) {
+    independent_gate_refusal_with_code(workspace, args, "POLICY_VIOLATION");
 }
 
 fn independent_gate_report<'a>(id: &'a str, actor: &'a str, verdict: &'a str) -> Vec<&'a str> {
@@ -6557,7 +6561,8 @@ fn e2e_independent_gate_policy_tightening_rejects_old_self_approval_and_reassign
     )
     .unwrap();
     independent_gate_refusal(&workspace, &["close", &id]);
-    independent_gate_refusal(
+    // #301 routes terminal `--status closed` through `br close` before close-policy gates.
+    independent_gate_refusal_with_code(
         &workspace,
         &[
             "update",
@@ -6567,6 +6572,7 @@ fn e2e_independent_gate_policy_tightening_rejects_old_self_approval_and_reassign
             "--status",
             "closed",
         ],
+        "VALIDATION_FAILED",
     );
     independent_gate_json(&workspace, &["update", &id, "--assignee", "verifier-c"]);
     independent_gate_refusal(&workspace, &["close", &id]);
@@ -6599,8 +6605,9 @@ fn e2e_independent_gate_reevaluates_current_reporter_and_provider_authorization(
         assert_eq!(list["gated_transitions"][0]["satisfied"], false);
     }
     independent_gate_refusal(&workspace, &args);
-    fs::write(policy_path, INDEPENDENT_GATE_POLICY).unwrap();
-    independent_gate_refusal(
+    fs::write(&policy_path, INDEPENDENT_GATE_POLICY).unwrap();
+    // #301 routes terminal `--status closed` through `br close` before close-policy gates.
+    independent_gate_refusal_with_code(
         &workspace,
         &[
             "update",
@@ -6610,7 +6617,30 @@ fn e2e_independent_gate_reevaluates_current_reporter_and_provider_authorization(
             "--status",
             "closed",
         ],
+        "VALIDATION_FAILED",
     );
+    // Also verify single-command prospective-assignee enforcement on a non-terminal gated transition.
+    let gated_rework_policy = INDEPENDENT_GATE_POLICY.replace(
+        "    \"in_progress -> closed\":\n      require_all: [independent_validation]\n",
+        "    \"in_progress -> closed\":\n      require_all: [independent_validation]\n    \"in_progress -> rework\":\n      require_all: [independent_validation]\n",
+    );
+    fs::write(&policy_path, &gated_rework_policy).unwrap();
+    let mut rework_pass = independent_gate_report(&id, "verifier-b", "pass");
+    rework_pass[6] = "verification-service";
+    rework_pass[12] = "rework";
+    independent_gate_json(&workspace, &rework_pass);
+    independent_gate_refusal(
+        &workspace,
+        &[
+            "update",
+            &id,
+            "--assignee",
+            "verifier-b",
+            "--status",
+            "rework",
+        ],
+    );
+    fs::write(policy_path, INDEPENDENT_GATE_POLICY).unwrap();
     independent_gate_json(&workspace, &["close", &id]);
 }
 

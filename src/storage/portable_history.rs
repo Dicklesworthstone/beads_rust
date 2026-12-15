@@ -1252,7 +1252,15 @@ impl SqliteStorage {
                 // The database already holds everything and more; its
                 // current-state rows are the newer ones.
                 Lineage::Behind => report.replayed.push(id.clone()),
-                Lineage::Same | Lineage::Ahead => {
+                Lineage::Same => {
+                    if (0..SPECS.len())
+                        .any(|index| incoming_index.rows(index, id) != local_index.rows(index, id))
+                    {
+                        eligible.insert(id.as_str());
+                    }
+                    report.replayed.push(id.clone());
+                }
+                Lineage::Ahead => {
                     eligible.insert(id.as_str());
                     report.replayed.push(id.clone());
                 }
@@ -1288,7 +1296,9 @@ impl SqliteStorage {
                     continue;
                 }
                 if !spec.append {
-                    insert(storage, spec, row, false)?;
+                    if incoming_index.rows(index, issue) != local_index.rows(index, issue) {
+                        insert(storage, spec, row, false)?;
+                    }
                     continue;
                 }
                 let seq = row[0]
