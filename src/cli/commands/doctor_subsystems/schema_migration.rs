@@ -831,9 +831,10 @@ fn resolve_context(cli: &config::CliOverrides) -> Result<MigrationContext> {
         authority.verify_database_authority()?;
         Arc::clone(authority)
     } else {
+        let lock_dir = config::workspace_write_lock_dir(&beads_dir, &paths.db_path);
         Arc::new(
             crate::sync::blocking_database_family_write_lock_with_timeout(
-                &beads_dir,
+                &lock_dir,
                 &paths.db_path,
                 cli.lock_timeout,
             )?,

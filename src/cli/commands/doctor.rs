@@ -2335,9 +2335,10 @@ fn acquire_doctor_database_write_authority(
     db_path: &Path,
     lock_timeout: Option<u64>,
 ) -> Result<Arc<crate::sync::DatabaseFamilyWriteLock>> {
+    let lock_dir = config::workspace_write_lock_dir(beads_dir, db_path);
     let write_authority = Arc::new(
         crate::sync::blocking_database_family_write_lock_with_timeout(
-            beads_dir,
+            &lock_dir,
             db_path,
             lock_timeout,
         )?,
@@ -13487,6 +13488,7 @@ fn execute_repair_indexes(
 ) -> Result<()> {
     // Applying REINDEX requires writer authority; describing it must not
     // create lock sidecars or bind/create the original database inode.
+    let lock_dir = config::workspace_write_lock_dir(beads_dir, &paths.db_path);
     let write_authority = if args.dry_run {
         None
     } else if let Some(authority) =
@@ -13494,7 +13496,7 @@ fn execute_repair_indexes(
     {
         refuse_incomplete_database_transition(beads_dir, &paths.db_path)?;
         if let Err(err) = authority.verify_database_authority() {
-            emit_concurrency_lost(beads_dir, &err, ctx, "--repair-indexes");
+            emit_concurrency_lost(&lock_dir, &err, ctx, "--repair-indexes");
             crate::shutdown::exit_process(DoctorExitCode::ConcurrencyLost.as_i32());
         }
         Some(Arc::clone(authority))
@@ -13502,7 +13504,7 @@ fn execute_repair_indexes(
         match acquire_doctor_database_write_authority(beads_dir, &paths.db_path, Some(0)) {
             Ok(authority) => Some(authority),
             Err(err) => {
-                emit_concurrency_lost(beads_dir, &err, ctx, "--repair-indexes");
+                emit_concurrency_lost(&lock_dir, &err, ctx, "--repair-indexes");
                 crate::shutdown::exit_process(DoctorExitCode::ConcurrencyLost.as_i32());
             }
         }
@@ -15202,12 +15204,13 @@ pub fn execute(args: &DoctorArgs, cli: &config::CliOverrides, ctx: &OutputContex
             && let Some(beads_dir) = config::discover_optional_beads_dir_with_cli(cli)?
         {
             let paths = config::resolve_paths(&beads_dir, cli.db.as_ref())?;
+            let lock_dir = config::workspace_write_lock_dir(&beads_dir, &paths.db_path);
             let write_authority = if let Some(authority) =
                 cli.database_family_write_authority_for(&beads_dir, &paths.db_path)
             {
                 refuse_incomplete_database_transition(&beads_dir, &paths.db_path)?;
                 if let Err(err) = authority.verify_database_authority() {
-                    emit_concurrency_lost(&beads_dir, &err, ctx, "doctor undo");
+                    emit_concurrency_lost(&lock_dir, &err, ctx, "doctor undo");
                     crate::shutdown::exit_process(DoctorExitCode::ConcurrencyLost.as_i32());
                 }
                 Arc::clone(authority)
@@ -15219,7 +15222,7 @@ pub fn execute(args: &DoctorArgs, cli: &config::CliOverrides, ctx: &OutputContex
                 ) {
                     Ok(authority) => authority,
                     Err(err) => {
-                        emit_concurrency_lost(&beads_dir, &err, ctx, "doctor undo");
+                        emit_concurrency_lost(&lock_dir, &err, ctx, "doctor undo");
                         crate::shutdown::exit_process(DoctorExitCode::ConcurrencyLost.as_i32());
                     }
                 }
@@ -15334,6 +15337,7 @@ pub fn execute(args: &DoctorArgs, cli: &config::CliOverrides, ctx: &OutputContex
     // file held against subsequent runs.
     let repair_write_authority: Option<Arc<crate::sync::DatabaseFamilyWriteLock>> =
         if args.repair && !args.dry_run && !args.robot_triage {
+            let lock_dir = config::workspace_write_lock_dir(&beads_dir, &paths.db_path);
             if let Some(authority) =
                 cli.database_family_write_authority_for(&beads_dir, &paths.db_path)
             {
@@ -15342,7 +15346,7 @@ pub fn execute(args: &DoctorArgs, cli: &config::CliOverrides, ctx: &OutputContex
                 // Reuse that exact inode-bound capability; a fresh flock
                 // handle in the same process would deadlock on Linux.
                 if let Err(err) = authority.verify_database_authority() {
-                    emit_concurrency_lost(&beads_dir, &err, ctx, "--repair");
+                    emit_concurrency_lost(&lock_dir, &err, ctx, "--repair");
                     crate::shutdown::exit_process(DoctorExitCode::ConcurrencyLost.as_i32());
                 }
                 Some(Arc::clone(authority))
@@ -15358,7 +15362,7 @@ pub fn execute(args: &DoctorArgs, cli: &config::CliOverrides, ctx: &OutputContex
                 // the default doctor path tries once and refuses fast.
                 let timeout_ms = cli.lock_timeout.unwrap_or(0);
                 match crate::sync::blocking_database_family_write_lock_with_timeout(
-                    &beads_dir,
+                    &lock_dir,
                     &paths.db_path,
                     Some(timeout_ms),
                 ) {
@@ -15369,13 +15373,13 @@ pub fn execute(args: &DoctorArgs, cli: &config::CliOverrides, ctx: &OutputContex
                             .bind_database_inode_for_mutation()
                             .and_then(|_| authority.verify_database_authority())
                         {
-                            emit_concurrency_lost(&beads_dir, &err, ctx, "--repair");
+                            emit_concurrency_lost(&lock_dir, &err, ctx, "--repair");
                             crate::shutdown::exit_process(DoctorExitCode::ConcurrencyLost.as_i32());
                         }
                         Some(authority)
                     }
                     Err(err) => {
-                        emit_concurrency_lost(&beads_dir, &err, ctx, "--repair");
+                        emit_concurrency_lost(&lock_dir, &err, ctx, "--repair");
                         crate::shutdown::exit_process(DoctorExitCode::ConcurrencyLost.as_i32());
                     }
                 }

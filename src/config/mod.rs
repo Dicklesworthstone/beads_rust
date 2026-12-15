@@ -899,8 +899,9 @@ fn open_sqlite_storage_with_recovery_after_fast_open_miss(
     let owned_write_authority = if write_authority.is_some() {
         None
     } else {
+        let lock_dir = workspace_write_lock_dir(beads_dir, &paths.db_path);
         let authority = Arc::new(blocking_database_family_write_lock_with_timeout(
-            beads_dir,
+            &lock_dir,
             &paths.db_path,
             lock_timeout,
         )?);
@@ -1759,8 +1760,9 @@ pub(crate) fn repair_database_from_jsonl_snapshot(
     source: &JsonlSourceSnapshot,
     jsonl_authority: &crate::sync::JsonlFamilyWriteLock,
 ) -> Result<(SqliteStorage, ImportResult, Vec<RecoveryBackupVerification>)> {
+    let lock_dir = workspace_write_lock_dir(beads_dir, db_path);
     let write_authority = Arc::new(blocking_database_family_write_lock_with_timeout(
-        beads_dir,
+        &lock_dir,
         db_path,
         lock_timeout,
     )?);
@@ -1821,8 +1823,9 @@ pub(crate) fn repair_database_from_jsonl_snapshot_with_import_config(
     source: &JsonlSourceSnapshot,
     jsonl_authority: &crate::sync::JsonlFamilyWriteLock,
 ) -> Result<(SqliteStorage, ImportResult, Vec<RecoveryBackupVerification>)> {
+    let lock_dir = workspace_write_lock_dir(beads_dir, db_path);
     let write_authority = Arc::new(blocking_database_family_write_lock_with_timeout(
-        beads_dir,
+        &lock_dir,
         db_path,
         lock_timeout,
     )?);
@@ -4130,8 +4133,9 @@ pub fn open_storage(
         .or_else(|| lock_timeout_from_layer(&merged_layer))
         .or(Some(30000));
 
+    let lock_dir = workspace_write_lock_dir(beads_dir, &startup.paths.db_path);
     let write_authority = Arc::new(blocking_database_family_write_lock_with_timeout(
-        beads_dir,
+        &lock_dir,
         &startup.paths.db_path,
         resolved_lock_timeout,
     )?);
@@ -5411,9 +5415,10 @@ fn open_storage_with_owned_write_authority(
         );
     }
 
+    let lock_dir = workspace_write_lock_dir(&startup.paths.beads_dir, &startup.paths.db_path);
     let authority = Arc::new(
         crate::sync::blocking_database_family_write_lock_with_timeout(
-            &startup.paths.beads_dir,
+            &lock_dir,
             &startup.paths.db_path,
             lock_timeout,
         )?,
@@ -6248,6 +6253,41 @@ fn path_is_within_beads_dir(path: &Path, beads_dir: &Path) -> bool {
     };
 
     effective_path.starts_with(beads_dir) || effective_path.starts_with(&canonical_beads)
+}
+
+/// Resolve the directory that owns `.write.lock` (and `.sync.lock`) for a
+/// database family.
+///
+/// Normally `.write.lock` lives in `beads_dir`. When `db_path` explicitly
+/// targets a standalone database outside `beads_dir` and outside
+/// `BEADS_CACHE_DIR`, place `.write.lock` in the target database's parent
+/// directory alongside `.br-db-write-<hash>.lock` so operations against one
+/// store never contend on an unrelated cwd-resolved workspace's lock (#636).
+#[must_use]
+pub fn workspace_write_lock_dir(beads_dir: &Path, db_path: &Path) -> PathBuf {
+    if path_is_within_beads_dir(db_path, beads_dir) {
+        return beads_dir.to_path_buf();
+    }
+    if env::var_os(crate::util::BEADS_CACHE_DIR_ENV).is_some_and(|value| !value.is_empty()) {
+        let cache_dir = crate::util::resolve_cache_dir(beads_dir);
+        if path_is_within_beads_dir(db_path, &cache_dir) {
+            return beads_dir.to_path_buf();
+        }
+    }
+    let resolved_db = if db_path.is_absolute() {
+        db_path.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(db_path)
+    } else {
+        db_path.to_path_buf()
+    };
+    resolved_db
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(
+            || beads_dir.to_path_buf(),
+            |parent| dunce::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()),
+        )
 }
 
 /// Fast prefix inference: reads only the first issue from JSONL.
@@ -15444,5 +15484,41 @@ mod config_key_registry_tests {
             missing.is_empty(),
             "getter keys missing from KNOWN_CONFIG_KEYS: {missing:?}"
         );
+    }
+
+    #[test]
+    fn workspace_write_lock_dir_follows_external_db_target_not_cwd_beads() {
+        use super::workspace_write_lock_dir;
+        use std::fs;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let cwd_beads = temp.path().join("workspace_b").join(".beads");
+        let external_dir = temp.path().join("external_store");
+        fs::create_dir_all(&cwd_beads).unwrap();
+        fs::create_dir_all(&external_dir).unwrap();
+
+        let internal_db = cwd_beads.join("beads.db");
+        assert_eq!(
+            workspace_write_lock_dir(&cwd_beads, &internal_db),
+            cwd_beads
+        );
+
+        let external_db = external_dir.join("custom.db");
+        let canonical_external = dunce::canonicalize(&external_dir).unwrap();
+        assert_eq!(
+            workspace_write_lock_dir(&cwd_beads, &external_db),
+            canonical_external
+        );
+
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("external_alias");
+            std::os::unix::fs::symlink(&external_dir, &alias).unwrap();
+            assert_eq!(
+                workspace_write_lock_dir(&cwd_beads, &alias.join("custom.db")),
+                canonical_external
+            );
+        }
     }
 }

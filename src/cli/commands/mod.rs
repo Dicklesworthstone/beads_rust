@@ -637,9 +637,10 @@ pub(super) fn acquire_routed_workspace_write_lock(
     }
 
     let startup = crate::config::load_startup_config_with_paths(beads_dir, None)?;
-    let lock_path = beads_dir.join(".write.lock");
+    let lock_dir = crate::config::workspace_write_lock_dir(beads_dir, &startup.paths.db_path);
+    let lock_path = lock_dir.join(".write.lock");
     let lock = crate::sync::blocking_database_family_write_lock_with_timeout(
-        beads_dir,
+        &lock_dir,
         &startup.paths.db_path,
         lock_timeout_ms,
     )

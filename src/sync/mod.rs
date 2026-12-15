@@ -5980,9 +5980,10 @@ pub(crate) fn apply_reviewed_additive_reconcile_under_authority(
 
     let (canonical_beads, canonical_database, configured_source, database_identity) =
         resolve_reviewed_additive_workspace(&request.beads_dir, request.db_override.as_ref())?;
+    let lock_dir = crate::config::workspace_write_lock_dir(&canonical_beads, &canonical_database);
     let write_authority = if let Some(authority) = retained_write_authority {
         authority.verify_database_authority()?;
-        let expected_workspace_lock = canonical_beads.join(".write.lock");
+        let expected_workspace_lock = lock_dir.join(".write.lock");
         let expected_authority_lock = database_write_authority_path(&canonical_database)?;
         if authority.workspace_lock_path != expected_workspace_lock
             || authority.authority_lock_path != expected_authority_lock
@@ -5996,7 +5997,7 @@ pub(crate) fn apply_reviewed_additive_reconcile_under_authority(
         Arc::clone(authority)
     } else {
         Arc::new(blocking_database_family_write_lock_with_timeout(
-            &canonical_beads,
+            &lock_dir,
             &canonical_database,
             request.lock_timeout_ms,
         )?)
@@ -6067,8 +6068,8 @@ pub(crate) fn apply_reviewed_additive_reconcile_under_authority(
         "validate path policy for",
     )?;
     let _sync_authority = redact_reviewed_path_result(
-        try_sync_lock(&canonical_beads),
-        &canonical_beads,
+        try_sync_lock(&lock_dir),
+        &lock_dir,
         "workspace",
         "acquire sync authority for",
     )?

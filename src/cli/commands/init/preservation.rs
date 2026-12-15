@@ -116,15 +116,17 @@ pub(super) fn open_storage(
     lock_timeout_ms: Option<u64>,
 ) -> Result<SqliteStorage> {
     verify_authority_target(db_path, supplied_authority)?;
-    let authority = match supplied_authority {
-        Some(authority) => Arc::clone(authority),
-        None => Arc::new(
+    let authority = if let Some(authority) = supplied_authority {
+        Arc::clone(authority)
+    } else {
+        let lock_dir = crate::config::workspace_write_lock_dir(beads_dir, db_path);
+        Arc::new(
             crate::sync::blocking_database_family_write_lock_with_timeout(
-                beads_dir,
+                &lock_dir,
                 db_path,
                 lock_timeout_ms,
             )?,
-        ),
+        )
     };
     authority.verify_database_authority()?;
     refuse_incomplete_database_transition(beads_dir, db_path)?;

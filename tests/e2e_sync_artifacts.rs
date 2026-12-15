@@ -2118,6 +2118,283 @@ fn e2e_sync_accepts_symlinked_workspace_alias_jsonl_and_rejects_escapes() {
     );
 }
 
+/// GitHub #636: `.write.lock` must follow the explicit `--db` target store,
+/// never the cwd-resolved workspace store — including both another `.beads/`
+/// workspace (direct or symlinked) and a standalone external `--db` file.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn e2e_636_write_lock_follows_db_target_not_cwd_store() {
+    let ws_a = BrWorkspace::new();
+    let ws_b = BrWorkspace::new();
+    let ws_ext_seed = BrWorkspace::new();
+    let ext_temp = tempfile::TempDir::new().expect("create external store tempdir");
+    let ext_dir = ext_temp.path().join("standalone");
+    fs::create_dir_all(&ext_dir).expect("create standalone store dir");
+
+    for (ws, label) in [(&ws_a, "a"), (&ws_b, "b"), (&ws_ext_seed, "ext_seed")] {
+        let init = run_br(ws, ["init"], &format!("init_636_{label}"));
+        assert!(
+            init.status.success(),
+            "init {label} failed: {}",
+            init.stderr
+        );
+        let create = run_br(
+            ws,
+            ["create", &format!("Seed {label}"), "--no-auto-flush"],
+            &format!("seed_create_636_{label}"),
+        );
+        assert!(
+            create.status.success(),
+            "seed create {label} failed: {}",
+            create.stderr
+        );
+        let flush = run_br(
+            ws,
+            ["sync", "--flush-only"],
+            &format!("seed_flush_636_{label}"),
+        );
+        assert!(
+            flush.status.success(),
+            "seed flush {label} failed: {}",
+            flush.stderr
+        );
+    }
+
+    // Materialize a standalone external database outside any `.beads/` directory.
+    let ext_db = ext_dir.join("custom.db");
+    fs::copy(ws_ext_seed.root.join(".beads/beads.db"), &ext_db).expect("copy standalone db");
+    fs::copy(
+        ws_ext_seed.root.join(".beads/issues.jsonl"),
+        ext_dir.join("issues.jsonl"),
+    )
+    .expect("copy standalone jsonl");
+
+    let db_a = ws_a.root.join(".beads/beads.db");
+    let db_a_str = db_a.to_string_lossy().into_owned();
+    let ext_db_str = ext_db.to_string_lossy().into_owned();
+
+    // Hold workspace B's `.write.lock` exclusively, then run commands from cwd = B
+    // targeting store A (direct and symlinked) and the standalone external DB.
+    let lock_b_path = ws_b.root.join(".beads/.write.lock");
+    let lock_b = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_b_path)
+        .expect("open B .write.lock");
+    lock_b.lock().expect("hold B .write.lock");
+
+    let create_a_from_b = run_br(
+        &ws_b,
+        [
+            "--lock-timeout",
+            "500",
+            "--db",
+            &db_a_str,
+            "create",
+            "Store A while B locked",
+            "--no-auto-flush",
+        ],
+        "create_a_from_b_636",
+    );
+    assert!(
+        create_a_from_b.status.success(),
+        "creating in store A from cwd B must not block on B/.beads/.write.lock: {}",
+        create_a_from_b.stderr
+    );
+
+    let flush_a_from_b = run_br(
+        &ws_b,
+        [
+            "--lock-timeout",
+            "500",
+            "--db",
+            &db_a_str,
+            "sync",
+            "--flush-only",
+        ],
+        "flush_a_from_b_636",
+    );
+    assert!(
+        flush_a_from_b.status.success(),
+        "flushing store A from cwd B must not block on B/.beads/.write.lock: {}",
+        flush_a_from_b.stderr
+    );
+
+    #[cfg(unix)]
+    {
+        let alias_root = ext_temp.path().join("alias_a");
+        std::os::unix::fs::symlink(&ws_a.root, &alias_root).expect("symlink store A");
+        let alias_db_str = alias_root
+            .join(".beads/beads.db")
+            .to_string_lossy()
+            .into_owned();
+        let flush_alias_a_from_b = run_br(
+            &ws_b,
+            [
+                "--lock-timeout",
+                "500",
+                "--db",
+                &alias_db_str,
+                "sync",
+                "--flush-only",
+            ],
+            "flush_alias_a_from_b_636",
+        );
+        assert!(
+            flush_alias_a_from_b.status.success(),
+            "flushing symlinked store A from cwd B must not block on B/.beads/.write.lock: {}",
+            flush_alias_a_from_b.stderr
+        );
+    }
+
+    let create_ext_from_b = run_br(
+        &ws_b,
+        [
+            "--lock-timeout",
+            "500",
+            "--db",
+            &ext_db_str,
+            "create",
+            "External DB while B locked",
+            "--no-auto-flush",
+        ],
+        "create_ext_from_b_636",
+    );
+    assert!(
+        create_ext_from_b.status.success(),
+        "creating in standalone external DB from cwd B must not block on B/.beads/.write.lock: {}",
+        create_ext_from_b.stderr
+    );
+
+    let flush_ext_from_b = run_br(
+        &ws_b,
+        [
+            "--lock-timeout",
+            "500",
+            "--db",
+            &ext_db_str,
+            "sync",
+            "--flush-only",
+        ],
+        "flush_ext_from_b_636",
+    );
+    assert!(
+        flush_ext_from_b.status.success(),
+        "flushing standalone external DB from cwd B must not block on B/.beads/.write.lock: {}",
+        flush_ext_from_b.stderr
+    );
+    assert!(
+        ext_dir.join(".write.lock").exists(),
+        "standalone external DB operations must place .write.lock in the target DB directory"
+    );
+
+    // Positive control: a write targeting workspace B itself MUST still block on B/.beads/.write.lock.
+    let blocked_b = run_br(
+        &ws_b,
+        [
+            "--lock-timeout",
+            "150",
+            "create",
+            "Blocked B write",
+            "--no-auto-flush",
+        ],
+        "blocked_b_while_b_locked_636",
+    );
+    assert!(
+        !blocked_b.status.success(),
+        "write targeting B must still fail while B/.beads/.write.lock is held"
+    );
+
+    // Release B's lock and hold A's and external's `.write.lock` exclusively:
+    // B must remain unblocked while writes targeting A or external fail on their own locks.
+    drop(lock_b);
+
+    let lock_a = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(ws_a.root.join(".beads/.write.lock"))
+        .expect("open A .write.lock");
+    lock_a.lock().expect("hold A .write.lock");
+
+    let lock_ext = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(ext_dir.join(".write.lock"))
+        .expect("open external .write.lock");
+    lock_ext.lock().expect("hold external .write.lock");
+
+    let create_b_unblocked = run_br(
+        &ws_b,
+        [
+            "--lock-timeout",
+            "500",
+            "create",
+            "B write while A and external locked",
+            "--no-auto-flush",
+        ],
+        "create_b_unblocked_636",
+    );
+    assert!(
+        create_b_unblocked.status.success(),
+        "write targeting B must not block on A or external .write.lock: {}",
+        create_b_unblocked.stderr
+    );
+
+    let flush_b_unblocked = run_br(
+        &ws_b,
+        ["--lock-timeout", "500", "sync", "--flush-only"],
+        "flush_b_unblocked_636",
+    );
+    assert!(
+        flush_b_unblocked.status.success(),
+        "flush targeting B must not block on A or external .write.lock: {}",
+        flush_b_unblocked.stderr
+    );
+
+    let blocked_a_from_b = run_br(
+        &ws_b,
+        [
+            "--lock-timeout",
+            "150",
+            "--db",
+            &db_a_str,
+            "sync",
+            "--flush-only",
+        ],
+        "blocked_a_from_b_636",
+    );
+    assert!(
+        !blocked_a_from_b.status.success(),
+        "flushing store A must block on A/.beads/.write.lock"
+    );
+
+    let blocked_ext_from_b = run_br(
+        &ws_b,
+        [
+            "--lock-timeout",
+            "150",
+            "--db",
+            &ext_db_str,
+            "sync",
+            "--flush-only",
+        ],
+        "blocked_ext_from_b_636",
+    );
+    assert!(
+        !blocked_ext_from_b.status.success(),
+        "flushing standalone external DB must block on external/.write.lock"
+    );
+
+    drop(lock_ext);
+    drop(lock_a);
+}
+
 /// Invoke the C `sqlite3` CLI to run `PRAGMA integrity_check` against the
 /// given database.  Returns stdout verbatim (expected to be "ok\n" for a
 /// clean DB).  If the binary is missing the test falls back to the string

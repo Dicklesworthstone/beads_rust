@@ -207,9 +207,10 @@ fn run(mut cli: Cli, json_error_mode: bool) -> Result<i32> {
             || commands::doctor_subsystems::schema_migration::wal_index_needs_recovery(
                 &paths.db_path,
             )?) {
+        let lock_dir = config::workspace_write_lock_dir(beads_dir, &paths.db_path);
         let authority = Arc::new(
             beads_rust::sync::blocking_database_family_write_lock_with_timeout(
-                beads_dir,
+                &lock_dir,
                 &paths.db_path,
                 ctx.startup_write_lock_timeout(&cli.command),
             )?,
@@ -256,15 +257,17 @@ fn run(mut cli: Cli, json_error_mode: bool) -> Result<i32> {
             // Read intent, not fast-open eligibility, protects this boundary.
             Some(stale_schema_observational_refusal(found))
         } else {
-            let authority = match startup_recovery_lock.as_ref() {
-                Some(authority) => Arc::clone(authority),
-                None => Arc::new(
+            let authority = if let Some(authority) = startup_recovery_lock.as_ref() {
+                Arc::clone(authority)
+            } else {
+                let lock_dir = config::workspace_write_lock_dir(&beads_dir, &paths.db_path);
+                Arc::new(
                     beads_rust::sync::blocking_database_family_write_lock_with_timeout(
-                        &beads_dir,
+                        &lock_dir,
                         &paths.db_path,
                         ctx.startup_write_lock_timeout(&cli.command),
                     )?,
-                ),
+                )
             };
             refuse_incomplete_database_transition(&beads_dir, &paths.db_path)?;
             let heal_ctx = commands::doctor_subsystems::schema_heal::HealContext {
@@ -401,8 +404,9 @@ fn run(mut cli: Cli, json_error_mode: bool) -> Result<i32> {
             .as_deref()
             .zip(ctx.paths.as_ref())
             .map(|(beads_dir, paths)| {
+                let lock_dir = config::workspace_write_lock_dir(beads_dir, &paths.db_path);
                 beads_rust::sync::blocking_database_family_write_lock_with_timeout(
-                    beads_dir,
+                    &lock_dir,
                     &paths.db_path,
                     lock_timeout,
                 )
@@ -417,8 +421,13 @@ fn run(mut cli: Cli, json_error_mode: bool) -> Result<i32> {
                 // generic lock-acquisition error. Other commands
                 // still flow through `handle_error` unchanged.
                 if let Commands::Doctor(doctor_args) = &cli.command {
-                    let lock_path = ctx
+                    let lock_dir = ctx
                         .beads_dir
+                        .as_deref()
+                        .zip(ctx.paths.as_ref())
+                        .map(|(d, paths)| config::workspace_write_lock_dir(d, &paths.db_path))
+                        .or_else(|| ctx.beads_dir.clone());
+                    let lock_path = lock_dir
                         .as_ref()
                         .map(|d| d.join(".write.lock"))
                         .unwrap_or_else(|| PathBuf::from(".beads/.write.lock"));
@@ -461,7 +470,7 @@ fn run(mut cli: Cli, json_error_mode: bool) -> Result<i32> {
                     if doctor_args.subcommand.is_none() {
                         if is_unwritable_write_lock_open_error(&lock_path, &e) {
                             return Ok(emit_read_only_doctor_write_lock_diagnostic(
-                                ctx.beads_dir.as_deref(),
+                                lock_dir.as_deref(),
                                 &e,
                                 json_error_mode,
                                 doctor_args.robot_triage,
@@ -469,7 +478,7 @@ fn run(mut cli: Cli, json_error_mode: bool) -> Result<i32> {
                         }
                         if is_write_lock_contention_error(&lock_path, &e) {
                             return Ok(emit_read_only_doctor_live_write_lock_diagnostic(
-                                ctx.beads_dir.as_deref(),
+                                lock_dir.as_deref(),
                                 &e,
                                 json_error_mode,
                                 doctor_args.robot_triage,
@@ -689,8 +698,9 @@ fn run(mut cli: Cli, json_error_mode: bool) -> Result<i32> {
         {
             let lock_timeout = ctx.write_lock_timeout();
             auto_import_write_lock = match ctx.beads_dir.as_deref().map(|beads_dir| {
+                let lock_dir = config::workspace_write_lock_dir(beads_dir, &paths.db_path);
                 beads_rust::sync::blocking_database_family_write_lock_with_timeout(
-                    beads_dir,
+                    &lock_dir,
                     &paths.db_path,
                     lock_timeout,
                 )
@@ -779,7 +789,8 @@ fn run(mut cli: Cli, json_error_mode: bool) -> Result<i32> {
                     beads_rust::sync::blocking_database_family_write_lock_with_timeout
                 };
                 auto_import_write_lock = match ctx.beads_dir.as_deref().map(|beads_dir| {
-                    acquire_authority(beads_dir, &paths.db_path, lock_timeout).map(Arc::new)
+                    let lock_dir = config::workspace_write_lock_dir(beads_dir, &paths.db_path);
+                    acquire_authority(&lock_dir, &paths.db_path, lock_timeout).map(Arc::new)
                 }) {
                     Some(Ok(lock)) => Some(lock),
                     Some(Err(BeadsError::ShuttingDown)) => {
@@ -844,11 +855,10 @@ fn run(mut cli: Cli, json_error_mode: bool) -> Result<i32> {
 
         if should_attempt_auto_import {
             let _ = auto_import_write_lock.as_ref();
-            let sync_lock = match ctx
-                .beads_dir
-                .as_deref()
-                .map(beads_rust::sync::try_sync_lock)
-            {
+            let sync_lock = match ctx.beads_dir.as_deref().map(|beads_dir| {
+                let lock_dir = config::workspace_write_lock_dir(beads_dir, &paths.db_path);
+                beads_rust::sync::try_sync_lock(&lock_dir)
+            }) {
                 Some(Ok(Some(lock))) => Some(lock),
                 Some(Ok(None)) => {
                     tracing::debug!(
@@ -1382,12 +1392,13 @@ fn run(mut cli: Cli, json_error_mode: bool) -> Result<i32> {
         && !ctx.no_auto_flush()
         && let (Some(res), Some(paths)) = (storage_result.as_mut(), ctx.paths.as_ref())
     {
-        let sync_lock = match beads_rust::sync::try_sync_lock(&paths.beads_dir) {
+        let sync_lock_dir = config::workspace_write_lock_dir(&paths.beads_dir, &paths.db_path);
+        let sync_lock = match beads_rust::sync::try_sync_lock(&sync_lock_dir) {
             Ok(Some(lock)) => Some(lock),
             Ok(None) => {
                 let err = BeadsError::Config(format!(
                     "Automatic JSONL export skipped because sync lock at {} is held by another process",
-                    paths.beads_dir.join(".sync.lock").display()
+                    sync_lock_dir.join(".sync.lock").display()
                 ));
                 auto_flush_failure = Some((paths.beads_dir.clone(), paths.jsonl_path.clone(), err));
                 None

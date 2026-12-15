@@ -496,9 +496,10 @@ impl BeadsState {
         ) -> fastmcp_rust::McpResult<R>,
     {
         // 1. Acquire the cross-process write lock.
+        let lock_dir = crate::config::workspace_write_lock_dir(&self.beads_dir, &self.db_path);
         let write_authority = Arc::new(
             crate::sync::blocking_database_family_write_lock_with_timeout(
-                &self.beads_dir,
+                &lock_dir,
                 &self.db_path,
                 self.write_lock_timeout_ms,
             )
@@ -512,17 +513,17 @@ impl BeadsState {
         // 2. Acquire the sync lock before committing a mutation. MCP writes
         // should not report success when JSONL export is known to be unguarded
         // or impossible.
-        let _sync_lock = match crate::sync::try_sync_lock(&self.beads_dir) {
+        let _sync_lock = match crate::sync::try_sync_lock(&lock_dir) {
             Ok(Some(lock)) => lock,
             Ok(None) => {
                 return Err(sync_lock_mcp_error(
-                    &self.beads_dir,
+                    &lock_dir,
                     &self.jsonl_path,
-                    sync_lock_busy_error(&self.beads_dir),
+                    sync_lock_busy_error(&lock_dir),
                 ));
             }
             Err(err) => {
-                return Err(sync_lock_mcp_error(&self.beads_dir, &self.jsonl_path, err));
+                return Err(sync_lock_mcp_error(&lock_dir, &self.jsonl_path, err));
             }
         };
 
