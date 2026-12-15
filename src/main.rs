@@ -108,6 +108,16 @@ fn run(mut cli: Cli, json_error_mode: bool) -> Result<i32> {
         )?;
     }
 
+    // Validate `doctor unblock` arguments and (for `--apply`) check the
+    // reviewed plan token observationally before Phase 1.5 creates write-lock
+    // sidecars in a foreign or stale workspace (#595).
+    if let Commands::Doctor(doctor_args) = &cli.command
+        && let Some(beads_rust::cli::DoctorSubcommand::Unblock(unblock_args)) =
+            &doctor_args.subcommand
+    {
+        commands::doctor::prevalidate_unblock_apply(doctor_args, unblock_args, &overrides)?;
+    }
+
     // Phase 1: Startup & Discovery (One-time)
     let mut ctx = match StartupContext::init(&overrides) {
         Ok(ctx) => ctx,

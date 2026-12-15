@@ -14612,59 +14612,60 @@ fn emit_fully_unblocked_open(
     );
 }
 
-/// Preview or apply a reviewed issue-status repair. This is an ordinary
-/// audited issue transaction, not a raw database repair or doctor undo action.
-/// Preview uses an observational snapshot and never imports or repairs storage.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn execute_unblock(
-    args: &crate::cli::DoctorUnblockArgs,
-    cli: &config::CliOverrides,
-    ctx: &OutputContext,
-) -> Result<()> {
+struct UnblockPreview {
+    storage_ctx: config::OpenStorageResult,
+    layer: config::ConfigLayer,
+    actor: String,
+    attribution: crate::storage::EventAttribution,
+    request: crate::storage::DependencyUnblockRequest,
+    plan: crate::storage::DependencyUnblockPlan,
+}
+
+pub(crate) fn validate_unblock_doctor_args(args: &DoctorArgs) -> Result<()> {
+    if let Some(crate::cli::DoctorSubcommand::Unblock(unblock)) = &args.subcommand
+        && (args.repair
+            || args.repair_indexes
+            || args.robot_triage
+            || args.selftest
+            || args.bundle.is_some()
+            || args.quick
+            || args.git_runtime_files
+            || !args.only.is_empty()
+            || !args.skip.is_empty()
+            || args.allow_repeated_repair
+            || args.unsafe_auto_fix
+            || (args.dry_run && unblock.apply))
+    {
+        return Err(BeadsError::validation(
+            "unblock",
+            "doctor unblock is a separately reviewed repair; do not combine it with flat doctor modes or filters, or --dry-run with --apply",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_unblock_apply_flags(args: &crate::cli::DoctorUnblockArgs) -> Result<()> {
     if args.apply != args.expect.is_some() || (args.apply && args.dry_run) {
         return Err(BeadsError::validation(
             "expect",
             "--apply requires the preview's --expect token; preview and --dry-run cannot apply a token",
         ));
     }
-    let beads_dir = config::discover_beads_dir_with_cli(cli)?;
-    let paths = config::resolve_paths(&beads_dir, cli.db.as_ref())?;
-    // Apply holds both families: --no-db writers also change the reviewed
-    // JSONL and must not race the repair or its subsequent publication.
-    let write_authority = if args.apply {
-        Some(
-            if let Some(authority) =
-                cli.database_family_write_authority_for(&beads_dir, &paths.db_path)
-            {
-                refuse_incomplete_database_transition(&beads_dir, &paths.db_path)?;
-                authority.verify_database_authority()?;
-                Arc::clone(authority)
-            } else {
-                acquire_doctor_database_write_authority(
-                    &beads_dir,
-                    &paths.db_path,
-                    cli.lock_timeout,
-                )?
-            },
-        )
-    } else {
-        None
-    };
-    let jsonl_authority = if args.apply {
-        Some(blocking_jsonl_family_write_lock_with_timeout(
-            &paths.jsonl_path,
-            cli.lock_timeout,
-        )?)
-    } else {
-        None
-    };
+    Ok(())
+}
 
+fn open_unblock_preview(
+    args: &crate::cli::DoctorUnblockArgs,
+    cli: &config::CliOverrides,
+    beads_dir: &Path,
+    paths: &config::ConfigPaths,
+) -> Result<UnblockPreview> {
     let mut observational = cli.clone();
     observational.read_only_storage = true;
     observational.read_only_fast_open = false;
     observational.no_auto_import = Some(true);
     observational.mark_no_db_write_intent(false);
-    let mut storage_ctx = config::open_storage_with_cli(&beads_dir, &observational)?;
+    let mut storage_ctx = config::open_storage_with_cli(beads_dir, &observational)?;
     if storage_ctx.no_db {
         return Err(BeadsError::validation(
             "no-db",
@@ -14708,23 +14709,108 @@ pub(crate) fn execute_unblock(
         ids: args.ids.clone(),
         authorized_ids: args.authorized_ids.clone(),
         target_status: args.to_status.clone(),
-        context: unblock_review_context(&paths)?,
+        context: unblock_review_context(paths)?,
     };
     let plan = storage_ctx
         .storage
         .preview_dependency_unblock(&request, &actor)?;
-    if request.context != unblock_review_context(&paths)? {
+    if request.context != unblock_review_context(paths)? {
         return Err(BeadsError::SyncConflict {
             message: "Repair inputs changed during preview; preview again".to_string(),
         });
     }
+    if let Some(expected) = args.expect.as_deref()
+        && expected != plan.plan_token
+    {
+        return Err(BeadsError::validation(
+            "expect",
+            "unblock preview is stale or its actor/options/workspace changed; review a new preview before applying",
+        ));
+    }
+    Ok(UnblockPreview {
+        storage_ctx,
+        layer,
+        actor,
+        attribution,
+        request,
+        plan,
+    })
+}
+
+/// Validate `doctor unblock` arguments and, for `--apply`, check the reviewed
+/// preview token observationally before startup acquires write-lock sidecars.
+///
+/// `execute_unblock` still re-runs the preview and token check after acquiring
+/// both database and JSONL write locks so concurrent mutations cannot slip in
+/// between prevalidation and apply (#595).
+pub fn prevalidate_unblock_apply(
+    doctor_args: &DoctorArgs,
+    args: &crate::cli::DoctorUnblockArgs,
+    cli: &config::CliOverrides,
+) -> Result<()> {
+    validate_unblock_doctor_args(doctor_args)?;
+    validate_unblock_apply_flags(args)?;
+    if !args.apply {
+        return Ok(());
+    }
+    let beads_dir = config::discover_beads_dir_with_cli(cli)?;
+    let paths = config::resolve_paths(&beads_dir, cli.db.as_ref())?;
+    refuse_incomplete_database_transition(&beads_dir, &paths.db_path)?;
+    let _ = open_unblock_preview(args, cli, &beads_dir, &paths)?;
+    Ok(())
+}
+
+/// Preview or apply a reviewed issue-status repair. This is an ordinary
+/// audited issue transaction, not a raw database repair or doctor undo action.
+/// Preview uses an observational snapshot and never imports or repairs storage.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn execute_unblock(
+    args: &crate::cli::DoctorUnblockArgs,
+    cli: &config::CliOverrides,
+    ctx: &OutputContext,
+) -> Result<()> {
+    validate_unblock_apply_flags(args)?;
+    let beads_dir = config::discover_beads_dir_with_cli(cli)?;
+    let paths = config::resolve_paths(&beads_dir, cli.db.as_ref())?;
+    // Apply holds both families: --no-db writers also change the reviewed
+    // JSONL and must not race the repair or its subsequent publication.
+    let write_authority = if args.apply {
+        Some(
+            if let Some(authority) =
+                cli.database_family_write_authority_for(&beads_dir, &paths.db_path)
+            {
+                refuse_incomplete_database_transition(&beads_dir, &paths.db_path)?;
+                authority.verify_database_authority()?;
+                Arc::clone(authority)
+            } else {
+                acquire_doctor_database_write_authority(
+                    &beads_dir,
+                    &paths.db_path,
+                    cli.lock_timeout,
+                )?
+            },
+        )
+    } else {
+        None
+    };
+    let jsonl_authority = if args.apply {
+        Some(blocking_jsonl_family_write_lock_with_timeout(
+            &paths.jsonl_path,
+            cli.lock_timeout,
+        )?)
+    } else {
+        None
+    };
+
+    let UnblockPreview {
+        mut storage_ctx,
+        layer,
+        actor,
+        attribution,
+        request,
+        plan,
+    } = open_unblock_preview(args, cli, &beads_dir, &paths)?;
     let mut payload = if let Some(expected) = args.expect.as_deref() {
-        if expected != plan.plan_token {
-            return Err(BeadsError::validation(
-                "expect",
-                "unblock preview is stale or its actor/options/workspace changed; review a new preview before applying",
-            ));
-        }
         let authority = write_authority.as_ref().ok_or_else(|| {
             BeadsError::internal("unblock apply is missing database write authority")
         })?;
@@ -15085,25 +15171,7 @@ fn inspect_existing_doctor_database(
 /// acquired before the pending-merge gate is violated.
 #[allow(clippy::too_many_lines)]
 pub fn execute(args: &DoctorArgs, cli: &config::CliOverrides, ctx: &OutputContext) -> Result<()> {
-    if let Some(crate::cli::DoctorSubcommand::Unblock(unblock)) = &args.subcommand
-        && (args.repair
-            || args.repair_indexes
-            || args.robot_triage
-            || args.selftest
-            || args.bundle.is_some()
-            || args.quick
-            || args.git_runtime_files
-            || !args.only.is_empty()
-            || !args.skip.is_empty()
-            || args.allow_repeated_repair
-            || args.unsafe_auto_fix
-            || (args.dry_run && unblock.apply))
-    {
-        return Err(BeadsError::validation(
-            "unblock",
-            "doctor unblock is a separately reviewed repair; do not combine it with flat doctor modes or filters, or --dry-run with --apply",
-        ));
-    }
+    validate_unblock_doctor_args(args)?;
     if args.git_runtime_files
         && (args.subcommand.is_some()
             || args.selftest

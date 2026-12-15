@@ -11884,27 +11884,70 @@ fn verify_tombstone_export_history(
     if protected_ids.is_empty() {
         return Ok(());
     }
+    let receipt_version = storage.get_metadata(METADATA_JSONL_ROW_RECEIPT_VERSION)?;
+    let indexed_receipts = receipt_version.as_deref() == Some(CURRENT_JSONL_ROW_RECEIPT_VERSION);
+    let trusted_receipts = jsonl_row_receipt_version_is_trusted(receipt_version.as_deref());
+    let unimported = storage.get_metadata(METADATA_JSONL_UNIMPORTED_SOURCE)?;
+    let source_fully_certified = indexed_receipts
+        && unimported.as_deref() == Some("false")
+        && storage
+            .get_metadata(METADATA_JSONL_CONTENT_HASH)?
+            .as_deref()
+            == Some(source.content_sha256());
+    let mut baseline_receipts: Option<BTreeMap<String, String>> = None;
+
     let mut reader = source.reader();
     let mut line = String::new();
     let mut batch = Vec::with_capacity(EXPORT_ISSUE_BATCH_SIZE);
     while reader.read_line(&mut line)? > 0 {
+        let trimmed = line.trim();
         // Existing export guards own malformed-source handling and explicit
         // force repair. Only identifiable protected rows need this additional
         // check; a malformed protected row itself still fails closed.
-        if let Ok(partial) = serde_json::from_str::<PartialId>(line.trim())
+        if let Ok(partial) = serde_json::from_str::<PartialId>(trimmed)
             && protected_ids.contains(&partial.id)
         {
             let issue: Issue =
-                serde_json::from_str(line.trim()).map_err(|error| BeadsError::SyncConflict {
+                serde_json::from_str(trimmed).map_err(|error| BeadsError::SyncConflict {
                     message: format!(
                         "Cannot verify tombstone history for '{}' before export: {error}",
                         partial.id
                     ),
                 })?;
-            batch.push(issue);
-            if batch.len() >= EXPORT_ISSUE_BATCH_SIZE {
-                verify_tombstone_export_history_batch(storage, &batch)?;
-                batch.clear();
+            // A live JSONL row whose exact payload already matches this
+            // database's certified row receipt carries no unimported peer
+            // facts; local `br delete` intentionally removes active
+            // dependencies before creating a tombstone.
+            let certified_live_baseline = issue.status != crate::model::Status::Tombstone
+                && if source_fully_certified {
+                    true
+                } else if trusted_receipts {
+                    let receipts = if let Some(map) = baseline_receipts.as_ref() {
+                        map
+                    } else {
+                        let loaded = if indexed_receipts {
+                            storage.get_jsonl_row_receipts()?
+                        } else {
+                            storage
+                                .get_metadata(METADATA_JSONL_ROW_HASHES)?
+                                .map(|value| serde_json::from_str(&value))
+                                .transpose()?
+                                .unwrap_or_default()
+                        };
+                        baseline_receipts.insert(loaded)
+                    };
+                    receipts
+                        .get(&issue.id)
+                        .is_some_and(|expected| expected == &jsonl_row_hash(&line))
+                } else {
+                    false
+                };
+            if !certified_live_baseline {
+                batch.push(issue);
+                if batch.len() >= EXPORT_ISSUE_BATCH_SIZE {
+                    verify_tombstone_export_history_batch(storage, &batch)?;
+                    batch.clear();
+                }
             }
         }
         line.clear();
