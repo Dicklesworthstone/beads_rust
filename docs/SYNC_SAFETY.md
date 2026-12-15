@@ -665,9 +665,10 @@ br sync --merge --force-db
 br sync --merge --force-jsonl
 ```
 
-The merge base is `.beads/beads.base.jsonl`. A successful export or merge updates
-that snapshot so future `--merge` runs can distinguish local SQLite edits from
-JSONL edits.
+The merge base is `.beads/beads.base.jsonl`. A successful export, merge, or
+clean certified import (exact `DB == JSONL` parity with zero dirty rows, zero
+uncertified local wins, and zero omitted rows) updates that snapshot so future
+`--merge` runs can distinguish local SQLite edits from JSONL edits.
 
 `--force-db`, `--force-jsonl`, and `--force` are mutually exclusive during
 `--merge`. They only resolve semantic merge conflicts; they do not bypass JSONL

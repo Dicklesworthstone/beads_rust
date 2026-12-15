@@ -1320,7 +1320,10 @@ fn dispatch_publishing_sync_subcommand(
         }
         SyncOperation::Import => {
             let import_args = import_args_for_prepared_storage(args, open_result);
-            let auto_rebuilt = open_result.auto_rebuilt;
+            let storage_mode = ImportStorageMode {
+                auto_rebuilt: open_result.auto_rebuilt,
+                no_db: open_result.no_db,
+            };
             let (storage, retained_source, retained_authority) = open_result.import_context();
             execute_import(
                 storage,
@@ -1331,7 +1334,7 @@ fn dispatch_publishing_sync_subcommand(
                 options.use_json,
                 options.show_progress,
                 options.retention_days,
-                auto_rebuilt,
+                storage_mode,
                 retained_source,
                 retained_authority,
                 &options.db_path,
@@ -3674,6 +3677,35 @@ fn emit_auto_rebuild_import_result(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct ImportStorageMode {
+    auto_rebuilt: bool,
+    no_db: bool,
+}
+
+fn maybe_refresh_base_snapshot_after_clean_import(
+    storage: &crate::storage::SqliteStorage,
+    source: &JsonlSourceSnapshot,
+    path_policy: &SyncPathPolicy,
+    allow_anchor_refresh: bool,
+    import_result: Option<&crate::sync::ImportResult>,
+) -> Result<()> {
+    if !allow_anchor_refresh
+        || !crate::sync::import_certifies_exact_db_jsonl_parity(storage, source, import_result)?
+    {
+        return Ok(());
+    }
+    crate::sync::refresh_base_snapshot_if_exact_bytes_differ(source, &path_policy.beads_dir)
+        .map_err(|err| BeadsError::WithContext {
+            context: format!(
+                "Failed to publish the merge anchor {} for the imported JSONL",
+                path_policy.beads_dir.join("beads.base.jsonl").display()
+            ),
+            source: Box::new(err),
+        })?;
+    Ok(())
+}
+
 /// Execute the --import-only operation.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn execute_import(
@@ -3685,12 +3717,16 @@ fn execute_import(
     use_json: bool,
     show_progress: bool,
     retention_days: Option<u64>,
-    auto_rebuilt: bool,
+    storage_mode: ImportStorageMode,
     retained_source: config::RetainedJsonlSourceRef<'_>,
     retained_authority: Option<&crate::sync::JsonlFamilyWriteLock>,
     db_path: &std::path::Path,
     ctx: &OutputContext,
 ) -> Result<Option<Arc<JsonlSourceSnapshot>>> {
+    let ImportStorageMode {
+        auto_rebuilt,
+        no_db,
+    } = storage_mode;
     info!("Starting JSONL import");
     let jsonl_path = &path_policy.jsonl_path;
     debug!(
@@ -3865,6 +3901,13 @@ fn execute_import(
             "Skipping import body: database was rebuilt from JSONL during open"
         );
         crate::sync::verify_jsonl_source_snapshot_current(source, jsonl_authority)?;
+        maybe_refresh_base_snapshot_after_clean_import(
+            storage,
+            source,
+            path_policy,
+            !no_db && salvage_receipt.is_none(),
+            None,
+        )?;
         emit_auto_rebuild_import_result(storage, use_json, ctx)?;
         return Ok(published_salvage_source);
     }
@@ -3928,6 +3971,13 @@ fn execute_import(
                 }
 
                 crate::sync::verify_jsonl_source_snapshot_current(source, jsonl_authority)?;
+                maybe_refresh_base_snapshot_after_clean_import(
+                    storage,
+                    source,
+                    path_policy,
+                    !no_db && salvage_receipt.is_none(),
+                    None,
+                )?;
                 if use_json {
                     let result = ImportResultOutput {
                         created: 0,
@@ -4224,6 +4274,13 @@ fn execute_import(
     }
 
     crate::sync::verify_jsonl_source_snapshot_current(source, jsonl_authority)?;
+    maybe_refresh_base_snapshot_after_clean_import(
+        storage,
+        source,
+        path_policy,
+        !no_db && salvage_receipt.is_none() && preserved_tombstones.is_empty(),
+        Some(&import_result),
+    )?;
 
     // Output result
     let result = ImportResultOutput {

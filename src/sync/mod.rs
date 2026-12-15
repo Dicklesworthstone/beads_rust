@@ -4560,6 +4560,11 @@ pub struct ImportResult {
     pub exact_duplicate_comments_deduplicated: usize,
     /// Number of export-hash rows recorded for the imported JSONL snapshot.
     pub export_hashes_recorded: usize,
+    /// Number of source records whose local database state differed and was
+    /// retained without full JSONL certification during this import.
+    pub uncertified_local_wins: usize,
+    /// Number of ephemeral JSONL records skipped without persistence.
+    pub ephemeral_skipped_count: usize,
     /// Number of blocked-cache rows rebuilt after import.
     pub blocked_cache_entries: usize,
     /// Number of child-counter rows rebuilt after import.
@@ -13988,6 +13993,20 @@ pub fn auto_import_if_stale(
         None,
     )?;
 
+    // Keep an existing merge anchor aligned with the cleanly imported
+    // generation (#571): if a peer change enters the database through
+    // automatic import and is later reverted in Git, a stale pre-import anchor
+    // would make `br sync --merge` misclassify the imported row as a local-only
+    // edit and silently undo the revert. Never create a new anchor where none
+    // existed, never follow non-regular anchors, and only refresh when exact
+    // DB == JSONL parity is strictly certified.
+    let anchor_path = beads_dir.join("beads.base.jsonl");
+    if fs::symlink_metadata(&anchor_path).is_ok_and(|meta| meta.file_type().is_file())
+        && import_certifies_exact_db_jsonl_parity(storage, &source, Some(&result))?
+    {
+        refresh_base_snapshot_if_exact_bytes_differ(&source, beads_dir)?;
+    }
+
     tracing::debug!(
         imported_count = result.imported_count,
         jsonl_path = %jsonl_path.display(),
@@ -17848,6 +17867,7 @@ fn stream_import_actions_in_tx(
             apply_prefix_renames(&mut issue, prefix_renames);
 
             if issue.ephemeral {
+                tx_result.ephemeral_skipped_count += 1;
                 progress.inc(1);
                 return Ok(());
             }
@@ -18164,6 +18184,7 @@ fn stream_import_actions_in_tx(
         config.retention_days,
         retention_as_of,
     )?;
+    tx_result.uncertified_local_wins = uncertified_local_wins;
     let needs_flush = uncertified_local_wins > 0;
     if needs_flush {
         tracing::debug!(
@@ -21184,6 +21205,98 @@ pub(crate) fn refresh_base_snapshot_from_flushed_jsonl_snapshot(
         std::io::copy(&mut source.reader(), writer).map_err(BeadsError::Io)?;
         Ok(())
     })
+}
+
+/// Returns `true` only when the database is strictly certified to match the
+/// exact imported `source` JSONL generation with zero local divergence (#571):
+/// - zero dirty rows and `needs_flush != "true"`
+/// - zero uncertified local wins, workflow refusals, tombstone skips or
+///   enrichment, prefix renames, ephemeral skips, orphan removals, or
+///   deduplicated duplicate comments
+/// - zero omitted DB rows, pending purges, or pending sync merges
+/// - stored content hash matches `source` with a trusted row-receipt version
+/// - exact 1:1 ID parity across `source`, exportable DB issues, and certified
+///   `export_hashes`
+pub(crate) fn import_certifies_exact_db_jsonl_parity(
+    storage: &SqliteStorage,
+    source: &JsonlSourceSnapshot,
+    import_result: Option<&ImportResult>,
+) -> Result<bool> {
+    if storage.get_dirty_issue_count()? != 0
+        || storage.get_metadata("needs_flush")?.as_deref() == Some("true")
+        || storage
+            .get_metadata(METADATA_JSONL_UNIMPORTED_SOURCE)?
+            .as_deref()
+            == Some("true")
+        || storage
+            .get_metadata(METADATA_JSONL_CONTENT_HASH)?
+            .as_deref()
+            != Some(source.content_sha256())
+        || !jsonl_row_receipt_version_is_trusted(
+            storage
+                .get_metadata(METADATA_JSONL_ROW_RECEIPT_VERSION)?
+                .as_deref(),
+        )
+        || !storage.get_purged_ids_pending_export()?.is_empty()
+        || !imported_omitted_ids(storage)?.is_empty()
+        || storage.pending_sync_merge_receipt()?.is_some()
+    {
+        return Ok(false);
+    }
+
+    if let Some(result) = import_result
+        && (result.uncertified_local_wins != 0
+            || result.ephemeral_skipped_count != 0
+            || result.tombstone_skipped != 0
+            || result.tombstone_enriched != 0
+            || result.orphans_removed != 0
+            || !result.workflow_refusals.is_empty()
+            || !result.prefix_renames.is_empty()
+            || result.exact_duplicate_comments_deduplicated != 0)
+    {
+        return Ok(false);
+    }
+
+    let (record_count, source_ids) = analyze_jsonl_snapshot(source)?;
+    if record_count != source_ids.len() {
+        return Ok(false);
+    }
+    let exportable_issues = storage.count_exportable_issues()?;
+    if exportable_issues != source_ids.len() {
+        return Ok(false);
+    }
+    if let Some(result) = import_result
+        && result.export_hashes_recorded != exportable_issues
+    {
+        return Ok(false);
+    }
+    let certified = load_import_export_hashes(storage)?;
+    Ok(certified.len() == exportable_issues
+        && source_ids.iter().all(|id| certified.contains_key(id)))
+}
+
+/// Refresh `beads.base.jsonl` to match `source` when the existing regular-file
+/// anchor is missing or byte-divergent. A byte-identical regular-file anchor
+/// is left untouched so idempotent sync operations keep its inode.
+pub(crate) fn refresh_base_snapshot_if_exact_bytes_differ(
+    source: &JsonlSourceSnapshot,
+    jsonl_dir: &Path,
+) -> Result<bool> {
+    let anchor_path = jsonl_dir.join("beads.base.jsonl");
+    let snapshot_bytes = {
+        let mut bytes = Vec::with_capacity(usize::try_from(source.size()).unwrap_or(0));
+        std::io::copy(&mut source.reader(), &mut bytes).map_err(BeadsError::Io)?;
+        bytes
+    };
+    let anchor_is_exact = fs::symlink_metadata(&anchor_path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+        && fs::read(&anchor_path).is_ok_and(|bytes| bytes == snapshot_bytes);
+    if anchor_is_exact {
+        return Ok(false);
+    }
+    refresh_base_snapshot_from_flushed_jsonl_snapshot(source, jsonl_dir)?;
+    Ok(true)
 }
 
 pub(crate) fn refresh_base_snapshot_from_flushed_jsonl_snapshot_under_authority(

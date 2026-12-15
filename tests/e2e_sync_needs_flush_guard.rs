@@ -2908,3 +2908,456 @@ fn merge_completes_when_its_export_records_the_first_coverage_warning() {
     );
     assert!(dirty_ids(&workspace).is_empty());
 }
+
+fn git_workspace_with_prefix(prefix: &str) -> BrWorkspace {
+    let workspace = BrWorkspace::new();
+    git(&workspace, &["init", "--initial-branch=main"]);
+    checked_br(&workspace, &["init", "--prefix", prefix], "init_prefix");
+    for name in ["config.yaml", "metadata.json", ".gitignore"] {
+        let path = format!(".beads/{name}");
+        if workspace.root.join(&path).exists() {
+            git(&workspace, &["add", "--", &path]);
+        }
+    }
+    workspace
+}
+
+/// GitHub #571 addendum: when a peer's close arrives via a clean import
+/// (explicit `br sync --import-only` OR automatic import before a mutating
+/// command) with exact DB == JSONL parity, `.beads/beads.base.jsonl` must
+/// refresh to the imported generation. Otherwise a subsequent `git revert`
+/// leaves `base == jsonl (open)` while `db == closed`, causing `br sync --merge`
+/// to misclassify the imported close as a local-only edit and silently undo the
+/// revert with `conflicts: 0`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn clean_import_refreshes_merge_anchor_so_git_revert_is_not_silently_undone() {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    for (via_auto_import, resolve_via_force_import) in [(false, true), (true, false)] {
+        let workspace = git_workspace_with_prefix("rev");
+        let beads_dir = workspace.root.join(".beads");
+        let jsonl_path = beads_dir.join("issues.jsonl");
+        let base_path = beads_dir.join("beads.base.jsonl");
+
+        let target_id = parse_created_json_id(
+            &checked_br(
+                &workspace,
+                &["create", "Issue closed on peer then reverted", "--json"],
+                "create_target",
+            )
+            .stdout,
+        );
+        let control_id = parse_created_json_id(
+            &checked_br(
+                &workspace,
+                &["create", "Unchanged sibling issue", "--json"],
+                "create_control",
+            )
+            .stdout,
+        );
+        checked_br(&workspace, &["sync", "--flush-only"], "seed_r0_anchor");
+        assert_eq!(
+            fs::read(&base_path).expect("read r0 base"),
+            fs::read(&jsonl_path).expect("read r0 jsonl"),
+            "baseline anchor must match initial open generation"
+        );
+        commit_jsonl(&workspace, "seed open issues");
+        let r0_bytes = fs::read(&jsonl_path).expect("r0 bytes");
+
+        // Peer closes target_id and commits R1.
+        let peer = clone_peer(&workspace);
+        checked_br(
+            &peer,
+            &["close", &target_id, "--reason", "Completed on peer"],
+            "peer_close_target",
+        );
+        commit_jsonl(&peer, "peer closes target issue");
+        pull_peer(&workspace, &peer);
+        let r1_bytes = fs::read(&jsonl_path).expect("r1 bytes");
+        assert_ne!(r1_bytes, r0_bytes);
+        assert_eq!(
+            fs::read(&base_path).expect("pre-import base"),
+            r0_bytes,
+            "anchor still reflects R0 before import"
+        );
+
+        // Import R1 cleanly through either explicit --import-only or auto-import.
+        if via_auto_import {
+            import_before_noop_mutation(&workspace, &control_id, "auto_import_r1");
+        } else {
+            checked_br(
+                &workspace,
+                &["sync", "--import-only", "--json"],
+                "explicit_import_r1",
+            );
+        }
+        assert!(dirty_ids(&workspace).is_empty());
+        assert_eq!(sync_metadata(&workspace)["needs_flush"], "false");
+        assert_eq!(
+            show_without_sync(&workspace, &target_id, "db_closed_after_r1")["status"],
+            "closed"
+        );
+        assert_eq!(
+            fs::read(&base_path).expect("refreshed r1 base"),
+            r1_bytes,
+            "clean import (via_auto_import={via_auto_import}) must refresh beads.base.jsonl to R1"
+        );
+
+        // Idempotent explicit --import-only keeps the anchor inode untouched.
+        #[cfg(unix)]
+        let inode_before = fs::metadata(&base_path).expect("base metadata").ino();
+        checked_br(
+            &workspace,
+            &["sync", "--import-only", "--json"],
+            "idempotent_import_r1",
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&base_path).expect("base metadata after").ino(),
+            inode_before,
+            "idempotent --import-only must not rewrite an already exact merge anchor"
+        );
+
+        // Revert peer's close in git: issues.jsonl goes back to R0 (older open row).
+        git(&workspace, &["revert", "--no-edit", "HEAD"]);
+        assert_eq!(fs::read(&jsonl_path).expect("reverted jsonl"), r0_bytes);
+
+        // Read-only commands and mutating commands both refuse with SYNC_CONFLICT
+        // without mutating DB, JSONL, or merge anchor.
+        assert_implicit_import_preserves_conflict(&workspace);
+        let witness_before_merge = sync_witness(&workspace);
+        let db_before_merge = import_database_state(&workspace);
+
+        // Plain `br sync --merge` must refuse with AmbiguousBase instead of
+        // silently keeping the imported close with conflicts: 0.
+        let merge_refused = run_br(
+            &workspace,
+            ["sync", "--merge", "--json"],
+            "merge_must_refuse_reverted_import",
+        );
+        assert!(
+            !merge_refused.status.success(),
+            "plain sync --merge must refuse reverted peer close instead of silently undoing revert: {merge_refused:?}"
+        );
+        let merge_output = format!("{}\n{}", merge_refused.stdout, merge_refused.stderr);
+        assert!(
+            merge_output.contains("AmbiguousBase"),
+            "expected AmbiguousBase conflict diagnostic, got: {merge_output}"
+        );
+        assert_eq!(
+            sync_witness(&workspace),
+            witness_before_merge,
+            "refused merge must leave source, anchor, receipts, and certificates unchanged"
+        );
+        assert_eq!(
+            import_database_state(&workspace),
+            db_before_merge,
+            "refused merge must leave database state unchanged"
+        );
+
+        // Explicitly accept the reverted JSONL via either `--import-only --force`
+        // or `--merge --force-jsonl`; both must leave DB, JSONL, and anchor at R0.
+        if resolve_via_force_import {
+            checked_br(
+                &workspace,
+                &["sync", "--import-only", "--force", "--json"],
+                "accept_revert_force_import",
+            );
+            assert_eq!(
+                fs::read(&base_path).expect("anchor after force import"),
+                r0_bytes,
+                "clean --import-only --force must refresh beads.base.jsonl to the reverted generation"
+            );
+        } else {
+            checked_br(
+                &workspace,
+                &["sync", "--merge", "--force-jsonl", "--json"],
+                "accept_revert_force_jsonl",
+            );
+        }
+
+        // Subsequent explicit flush and ordinary mutation must preserve the reverted
+        // open state without resurrecting the older closed DB row.
+        checked_br(
+            &workspace,
+            &["sync", "--flush-only", "--json"],
+            "flush_after_revert",
+        );
+        let post_revert = checked_br(
+            &workspace,
+            &["create", "Work after accepting revert", "--json"],
+            "mutation_after_revert",
+        );
+        assert!(
+            !post_revert.stderr.contains("AUTO_FLUSH_FAILED"),
+            "{post_revert:?}"
+        );
+        assert_eq!(
+            jsonl_record(&jsonl_path, &target_id)["status"],
+            "open",
+            "reverted open status must survive subsequent flush and mutation"
+        );
+        assert_eq!(
+            show_without_sync(&workspace, &target_id, "db_open_after_flush")["status"],
+            "open",
+            "database must retain reverted open status"
+        );
+        assert!(dirty_ids(&workspace).is_empty());
+    }
+}
+
+/// GitHub #571 addendum: after importing a peer's revision cleanly, a second
+/// sequential peer update to that same issue must merge cleanly alongside an
+/// unrelated local edit rather than triggering a spurious `BothModified`
+/// conflict against a stale pre-import anchor.
+#[test]
+fn clean_import_anchor_refresh_avoids_spurious_both_modified_after_sequential_peer_updates() {
+    let workspace = git_workspace_with_prefix("seq");
+    let beads_dir = workspace.root.join(".beads");
+    let jsonl_path = beads_dir.join("issues.jsonl");
+    let base_path = beads_dir.join("beads.base.jsonl");
+
+    let peer_issue = parse_created_json_id(
+        &checked_br(
+            &workspace,
+            &["create", "Peer edited twice", "--json"],
+            "seed_peer",
+        )
+        .stdout,
+    );
+    let local_issue = parse_created_json_id(
+        &checked_br(
+            &workspace,
+            &["create", "Local edited once", "--json"],
+            "seed_local",
+        )
+        .stdout,
+    );
+    checked_br(&workspace, &["sync", "--flush-only"], "seed_anchor");
+    commit_jsonl(&workspace, "seed initial revisions");
+
+    let peer = clone_peer(&workspace);
+    checked_br(
+        &peer,
+        &["update", &peer_issue, "--title", "Peer revision 1"],
+        "peer_rev1",
+    );
+    commit_jsonl(&peer, "peer rev 1");
+    pull_peer(&workspace, &peer);
+    checked_br(
+        &workspace,
+        &["sync", "--import-only", "--json"],
+        "import_peer_rev1",
+    );
+    assert_eq!(
+        fs::read(&base_path).expect("r1 base"),
+        fs::read(&jsonl_path).expect("r1 jsonl"),
+        "anchor must advance to peer revision 1"
+    );
+
+    checked_br(
+        &peer,
+        &["update", &peer_issue, "--title", "Peer revision 2"],
+        "peer_rev2",
+    );
+    commit_jsonl(&peer, "peer rev 2");
+    pull_peer(&workspace, &peer);
+
+    checked_br(
+        &workspace,
+        &[
+            "update",
+            &local_issue,
+            "--title",
+            "Local independent edit",
+            "--no-auto-import",
+            "--no-auto-flush",
+        ],
+        "local_edit",
+    );
+
+    checked_br(
+        &workspace,
+        &["sync", "--merge", "--json"],
+        "merge_without_spurious_conflict",
+    );
+    assert_eq!(
+        jsonl_record(&jsonl_path, &peer_issue)["title"],
+        "Peer revision 2"
+    );
+    assert_eq!(
+        jsonl_record(&jsonl_path, &local_issue)["title"],
+        "Local independent edit"
+    );
+    assert_eq!(
+        fs::read(&base_path).expect("merged base"),
+        fs::read(&jsonl_path).expect("merged jsonl")
+    );
+    assert!(dirty_ids(&workspace).is_empty());
+}
+
+/// Planted negative controls for #571: `br sync --import-only` must NOT
+/// overwrite `.beads/beads.base.jsonl` whenever exact DB == JSONL parity is
+/// not certified (dirty local rows, uncertified local wins over older JSONL,
+/// or omitted DB rows absent from JSONL).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dirty_or_partial_imports_never_corrupt_merge_anchor() {
+    // Case A: dirty local issue exists while importing a newer peer row.
+    {
+        let workspace = BrWorkspace::new();
+        checked_br(&workspace, &["init", "--prefix", "neg"], "init_dirty");
+        let local_id = parse_created_json_id(
+            &checked_br(
+                &workspace,
+                &["create", "Local dirty row", "--json"],
+                "create_local",
+            )
+            .stdout,
+        );
+        let peer_id = parse_created_json_id(
+            &checked_br(
+                &workspace,
+                &["create", "Peer updated row", "--json"],
+                "create_peer",
+            )
+            .stdout,
+        );
+        checked_br(&workspace, &["sync", "--flush-only"], "flush_dirty_base");
+        let beads_dir = workspace.root.join(".beads");
+        let jsonl_path = beads_dir.join("issues.jsonl");
+        let base_path = beads_dir.join("beads.base.jsonl");
+        let anchor_before = fs::read(&base_path).expect("anchor before dirty import");
+
+        checked_br(
+            &workspace,
+            &[
+                "update",
+                &local_id,
+                "--title",
+                "Unflushed local edit",
+                "--no-auto-flush",
+            ],
+            "dirty_local_update",
+        );
+        let mut incoming = jsonl_records(&jsonl_path);
+        let peer_row = incoming
+            .iter_mut()
+            .find(|row| row["id"] == peer_id)
+            .expect("peer row");
+        peer_row["title"] = Value::from("Newer peer edit");
+        peer_row["updated_at"] = Value::from("2099-01-01T00:00:00Z");
+        write_jsonl_records(&jsonl_path, &incoming);
+
+        checked_br(
+            &workspace,
+            &["sync", "--import-only", "--no-auto-flush", "--json"],
+            "import_with_dirty_row",
+        );
+        assert_eq!(dirty_ids(&workspace), vec![local_id]);
+        assert_eq!(
+            fs::read(&base_path).expect("anchor after dirty import"),
+            anchor_before,
+            "import with dirty local rows must not overwrite beads.base.jsonl"
+        );
+    }
+
+    // Case B: explicit non-forced import retains a newer local row over an
+    // older divergent JSONL row (uncertified_local_wins > 0, needs_flush=true).
+    {
+        let workspace = BrWorkspace::new();
+        checked_br(&workspace, &["init", "--prefix", "neg"], "init_uncert");
+        let target_id = parse_created_json_id(
+            &checked_br(
+                &workspace,
+                &["create", "Local winner row", "--json"],
+                "create_target",
+            )
+            .stdout,
+        );
+        checked_br(
+            &workspace,
+            &["close", &target_id, "--reason", "done"],
+            "close_target",
+        );
+        checked_br(&workspace, &["sync", "--flush-only"], "flush_uncert_base");
+        let beads_dir = workspace.root.join(".beads");
+        let jsonl_path = beads_dir.join("issues.jsonl");
+        let base_path = beads_dir.join("beads.base.jsonl");
+        let anchor_before = fs::read(&base_path).expect("anchor before uncertified import");
+
+        let mut reverted = jsonl_records(&jsonl_path);
+        reverted[0]["status"] = Value::from("open");
+        reverted[0]["closed_at"] = Value::Null;
+        reverted[0]["close_reason"] = Value::Null;
+        reverted[0]["updated_at"] = Value::from(IMPORT_FIXTURE_TIME);
+        write_jsonl_records(&jsonl_path, &reverted);
+
+        checked_br(
+            &workspace,
+            &["sync", "--import-only", "--no-auto-flush", "--json"],
+            "explicit_import_with_local_win",
+        );
+        assert_eq!(sync_metadata(&workspace)["needs_flush"], "true");
+        assert_eq!(
+            fs::read(&base_path).expect("anchor after uncertified import"),
+            anchor_before,
+            "import with uncertified local wins must not overwrite beads.base.jsonl"
+        );
+    }
+
+    // Case C: JSONL omits a DB issue (branch switch / partial population);
+    // dirty_count == 0 and needs_flush == false, yet DB != JSONL.
+    {
+        let workspace = BrWorkspace::new();
+        checked_br(&workspace, &["init", "--prefix", "neg"], "init_omit");
+        let kept_id = parse_created_json_id(
+            &checked_br(
+                &workspace,
+                &["create", "Kept issue", "--json"],
+                "create_kept",
+            )
+            .stdout,
+        );
+        let omitted_id = parse_created_json_id(
+            &checked_br(
+                &workspace,
+                &["create", "Omitted issue", "--json"],
+                "create_omitted",
+            )
+            .stdout,
+        );
+        checked_br(&workspace, &["sync", "--flush-only"], "flush_omit_base");
+        let beads_dir = workspace.root.join(".beads");
+        let jsonl_path = beads_dir.join("issues.jsonl");
+        let base_path = beads_dir.join("beads.base.jsonl");
+        let anchor_before = fs::read(&base_path).expect("anchor before omitted import");
+
+        let mut partial: Vec<Value> = jsonl_records(&jsonl_path)
+            .into_iter()
+            .filter(|row| row["id"] != omitted_id)
+            .collect();
+        partial[0]["title"] = Value::from("Updated kept issue");
+        partial[0]["updated_at"] = Value::from("2099-01-01T00:00:00Z");
+        write_jsonl_records(&jsonl_path, &partial);
+
+        checked_br(
+            &workspace,
+            &["sync", "--import-only", "--no-auto-flush", "--json"],
+            "import_with_omitted_row",
+        );
+        assert!(dirty_ids(&workspace).is_empty());
+        assert_eq!(sync_metadata(&workspace)["needs_flush"], "false");
+        assert_eq!(
+            show_without_sync(&workspace, &kept_id, "kept_updated")["title"],
+            "Updated kept issue"
+        );
+        assert_eq!(
+            fs::read(&base_path).expect("anchor after omitted import"),
+            anchor_before,
+            "import that leaves omitted DB rows absent from JSONL must not overwrite beads.base.jsonl"
+        );
+    }
+}
