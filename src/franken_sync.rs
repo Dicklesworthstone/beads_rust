@@ -725,6 +725,10 @@ pub mod compat {
     /// [`fsqlite::compat::open_with_flags`]).
     pub fn open_with_flags(path: &str, flags: OpenFlags) -> Result<Connection, FrankenError> {
         let serialized = flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE);
+        if !serialized && wal_index::read_only_open_must_refuse_wal_index(path) {
+            wal_index::warn_if_poisoned(path);
+            return Err(FrankenError::BusyRecovery);
+        }
         let inner = drive(fsqlite::compat::open_with_flags(path, flags)).inspect_err(|error| {
             if matches!(error, FrankenError::BusyRecovery) {
                 wal_index::warn_if_poisoned(path);

@@ -640,6 +640,52 @@ pub(super) fn warn_if_poisoned(path: &str) {
     }
 }
 
+/// Refuse direct read-only engine opens when the on-disk `-shm` WAL index is
+/// poisoned, stale, or uninitialized beside a WAL sidecar.
+///
+/// FrankenSQLite 0.5.1 adopts stock SQLite's first-attacher recovery on plain
+/// `SQLITE_OPEN_READ_ONLY` opens (`ReadOnlyWithWalIndexRecovery`), which would
+/// silently rewrite `-shm` on disk when no peer is attached. Observational
+/// read-only opens in `br` must never mutate the live database family; callers
+/// that read behind a damaged index route through a private snapshot
+/// (`SqliteStorage::open_current_read_only`), while recovery paths explicitly
+/// rebuild under database-family write authority.
+pub(super) fn read_only_open_must_refuse_wal_index(path: &str) -> bool {
+    if !ENGINE_READS_ON_DISK_WAL_INDEX
+        || path.is_empty()
+        || path == ":memory:"
+        || path.starts_with("file:")
+    {
+        return false;
+    }
+    let db = Path::new(path);
+    if poisoned_index_present(db).unwrap_or(false) || stale_index_present(db).unwrap_or(false) {
+        return true;
+    }
+    let wal_path = sidecar(db, "-wal");
+    let Ok(wal_meta) = fs::symlink_metadata(&wal_path) else {
+        return false;
+    };
+    if !wal_meta.file_type().is_file() {
+        return false;
+    }
+    let shm_path = sidecar(db, "-shm");
+    let Ok(shm_meta) = fs::symlink_metadata(&shm_path) else {
+        return false;
+    };
+    if !shm_meta.file_type().is_file() {
+        return false;
+    }
+    if shm_meta.len() < 96 {
+        return true;
+    }
+    wal_meta.len() == 0
+        && prefix::<96>(&shm_path)
+            .ok()
+            .flatten()
+            .is_some_and(|shm| shm[..48] == shm[48..] && shm[12] == 0)
+}
+
 /// The frames a SQLite reader may use from a WAL, found by SQLite's own
 /// recovery rule: complete frames are read while their salts and the rolling
 /// checksum hold, and the last commit frame among them ends what readers see.

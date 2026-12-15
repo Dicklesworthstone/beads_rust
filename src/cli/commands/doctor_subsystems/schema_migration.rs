@@ -13742,9 +13742,48 @@ mod tests {
             let conn = Connection::open(migration.db_path.to_string_lossy().into_owned()).unwrap();
             conn.execute("DROP TABLE operator_constraint").unwrap();
             conn.execute(&declaration(changed)).unwrap();
+            let stored_after_sql = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='operator_constraint'",
+                )
+                .unwrap()
+                .get(0)
+                .and_then(SqliteValue::as_text)
+                .unwrap_or_default()
+                .to_string();
             close_connection(conn).unwrap();
             let plan_after = build_plan(&migration.db_path).unwrap();
-            assert_eq!(plan_before.logical_witness, plan_after.logical_witness);
+            // FrankenSQLite 0.5.1 enables DQS fallback by rewriting unresolved
+            // double-quoted identifiers ("ALLOWED" / "allowed") into single-quoted
+            // string literals ('ALLOWED' / 'allowed') before storing sqlite_master.
+            // Single-quoted literals preserve case in the v1 token fingerprint, so
+            // schema_sha256 already distinguishes that case alongside plan_token;
+            // all other cases keep an identical v1 logical_witness and rely on
+            // preserved_schema_sha256 in plan_token.
+            if before.contains("\"ALLOWED\"") && stored_after_sql.contains("'allowed'") {
+                assert_eq!(
+                    plan_before.logical_witness.user_version,
+                    plan_after.logical_witness.user_version
+                );
+                assert_eq!(
+                    plan_before.logical_witness.integrity_check,
+                    plan_after.logical_witness.integrity_check
+                );
+                assert_eq!(
+                    plan_before.logical_witness.contents_sha256,
+                    plan_after.logical_witness.contents_sha256
+                );
+                assert_eq!(
+                    plan_before.logical_witness.tables,
+                    plan_after.logical_witness.tables
+                );
+                assert_ne!(
+                    plan_before.logical_witness.schema_sha256,
+                    plan_after.logical_witness.schema_sha256
+                );
+            } else {
+                assert_eq!(plan_before.logical_witness, plan_after.logical_witness);
+            }
             assert_ne!(plan_before.plan_token, plan_after.plan_token);
             let bytes_before = fs::read(&migration.db_path).unwrap();
             execute_apply(

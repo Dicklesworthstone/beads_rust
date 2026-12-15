@@ -9960,8 +9960,8 @@ impl SqliteStorage {
         Ok(issues)
     }
 
-    // Only the test-only preservation scan still decodes through this helper.
-    #[cfg(test)]
+    // Batched `WHERE id IN (...)` issue decoding for multi-ID import/export
+    // hydration and the preservation scan.
     fn get_issues_by_ids_with_decoder(
         &self,
         ids: &[String],
@@ -22291,7 +22291,14 @@ impl SqliteStorage {
             return Ok(Vec::new());
         }
 
-        let mut issues = self.get_issues_by_ids(ids)?;
+        // Keep single-ID lookups on the direct point-lookup path while using
+        // batched `WHERE id IN (...)` queries for multi-ID skip certification
+        // and batch export (#574), avoiding N per-row point reads.
+        let mut issues = if ids.len() == 1 {
+            self.get_issues_by_ids(ids)?
+        } else {
+            self.get_issues_by_ids_with_decoder(ids, Self::issue_from_row)?
+        };
 
         // Fetch relations in batch
         let labels_map = self.get_labels_for_issues(ids)?;
@@ -34263,15 +34270,42 @@ required_fields:
         let created_at = Utc.with_ymd_and_hms(2025, 7, 1, 0, 0, 0).unwrap();
         let description = "x".repeat(10_000);
         let target = format!("bd-pager-{:04}", ISSUE_COUNT - 1);
+        let mut extra_label_issue_ids = Vec::with_capacity(ISSUE_COUNT - 2);
         for index in 0..ISSUE_COUNT {
             let id = format!("bd-pager-{index:04}");
             let mut issue = make_issue(&id, &id, Status::Open, 2, None, created_at, None);
             issue.description = Some(description.clone());
             if id != target {
                 issue.labels.push("unrelated".to_string());
+                if index > 0 {
+                    extra_label_issue_ids.push(id);
+                }
             }
             storage.create_issue(&issue, "tester").unwrap();
         }
+        // Populate unrelated issues (excluding the first issue asserted below)
+        // with enough valid labels (57 <= 64 max, 49 <= 50 chars each) so the
+        // `labels` table spans > ISSUE_COUNT B-tree leaf pages. `fsqlite 0.5.1`
+        // caches leaf pages across cursor steps, so a 2-page table cannot reach
+        // ISSUE_COUNT pager accesses even under a genuine full-table scan.
+        storage.conn.execute("BEGIN").unwrap();
+        let label_padding = "l".repeat(36);
+        for id in &extra_label_issue_ids {
+            for label_idx in 0..56 {
+                let label = format!("unrelated-{label_idx:02}-{label_padding}");
+                storage
+                    .conn
+                    .execute_with_params(
+                        "INSERT INTO labels (issue_id, label) VALUES (?, ?)",
+                        &[
+                            SqliteValue::from(id.as_str()),
+                            SqliteValue::from(label.as_str()),
+                        ],
+                    )
+                    .unwrap();
+            }
+        }
+        storage.conn.execute("COMMIT").unwrap();
         storage.clear_all_dirty_issues().unwrap();
         drop(storage);
         let mut storage = SqliteStorage::open(&database).unwrap();
@@ -34287,11 +34321,14 @@ required_fields:
 
         // Positive controls for two pager-backed scans that the zero-MemDB-
         // hydration assertion alone cannot detect on the pinned engine.
+        // `fsqlite 0.5.1` optimizes single-element `WHERE id IN (?)` and
+        // composite-PK `labels` lookups into index seeks, so use `NOT INDEXED`
+        // to force genuine table scans for both positive controls.
         let before = pager_accesses(&storage);
         let rows = storage
             .conn
             .query_with_params(
-                "SELECT id, status FROM issues WHERE id IN (?)",
+                "SELECT id, status FROM issues NOT INDEXED WHERE id = ?",
                 &[SqliteValue::from(target.as_str())],
             )
             .unwrap();
@@ -34305,7 +34342,7 @@ required_fields:
         let row = storage
             .conn
             .query_row_with_params(
-                "SELECT count(*) FROM labels WHERE issue_id = ? AND label = ?",
+                "SELECT count(*) FROM labels NOT INDEXED WHERE issue_id = ? AND label = ?",
                 &[SqliteValue::from(target.as_str()), SqliteValue::from("new")],
             )
             .unwrap();
