@@ -2394,3 +2394,278 @@ fn export_sets_correct_permissions() {
     artifacts.log("verification", "PASSED: Correct permissions set");
     artifacts.save();
 }
+
+/// GitHub #644: `br sync --flush-only` must commit its pending-flush intent to
+/// SQLite BEFORE replacing `issues.jsonl`, `beads.base.jsonl`, or
+/// `issues.history.jsonl`. When an external holder owns SQLite's WAL_WRITE_LOCK
+/// (byte 120 of `beads.db-shm`), the flush must fail cleanly without mutating
+/// any workspace JSONL files, leaving subsequent creates and flushes completely
+/// unblocked once the lock clears.
+#[test]
+#[cfg(unix)]
+fn e2e_644_flush_does_not_publish_before_wal_write_lock_commits() {
+    use std::io::{BufRead, BufReader};
+
+    let _log = common::test_log("e2e_644_flush_does_not_publish_before_wal_write_lock_commits");
+
+    let workspace = BrWorkspace::new();
+    assert_run_success(&run_br(&workspace, ["init"], "init_644"), "init_644");
+    assert_run_success(
+        &run_br(
+            &workspace,
+            ["create", "seed", "--no-auto-flush"],
+            "seed_644",
+        ),
+        "seed_644",
+    );
+    flush_and_assert_clean(&workspace, "seed_flush_644");
+
+    assert_run_success(
+        &run_br(
+            &workspace,
+            ["create", "dirty-before-lock", "--no-auto-flush"],
+            "dirty_create_644",
+        ),
+        "dirty_create_644",
+    );
+
+    let beads_dir = workspace.root.join(".beads");
+    let jsonl_path = beads_dir.join("issues.jsonl");
+    let base_path = beads_dir.join("beads.base.jsonl");
+    let history_path = beads_dir.join("issues.history.jsonl");
+    let shm_path = beads_dir.join("beads.db-shm");
+
+    let jsonl_before = fs::read(&jsonl_path).expect("read issues.jsonl before lock");
+    let base_before = fs::read(&base_path).expect("read beads.base.jsonl before lock");
+    let history_before = history_path
+        .exists()
+        .then(|| fs::read(&history_path).expect("read issues.history.jsonl before lock"));
+
+    // Hold SQLite's WAL_WRITE_LOCK (byte 120, length 1 on beads.db-shm) in a
+    // separate process without holding `.beads/.write.lock`, reproducing #644.
+    let holder_script = r#"
+import fcntl, os, sys
+path = sys.argv[1]
+fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+if os.fstat(fd).st_size < 128:
+    os.ftruncate(fd, 128)
+fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 120, os.SEEK_SET)
+sys.stdout.write("LOCKED\n")
+sys.stdout.flush()
+sys.stdin.read()
+"#;
+    let mut holder = StdCommand::new("python3")
+        .arg("-c")
+        .arg(holder_script)
+        .arg(&shm_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn WAL_WRITE_LOCK holder");
+
+    let mut ready_line = String::new();
+    BufReader::new(holder.stdout.take().expect("holder stdout"))
+        .read_line(&mut ready_line)
+        .expect("read LOCKED handshake");
+    if ready_line.trim() != "LOCKED" {
+        let output = holder.wait_with_output().expect("collect holder stderr");
+        panic!(
+            "WAL_WRITE_LOCK holder did not acquire byte 120: stdout={ready_line:?}, status={:?}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let blocked_flush = run_br(
+        &workspace,
+        ["--lock-timeout", "500", "sync", "--flush-only", "--json"],
+        "blocked_flush_644",
+    );
+
+    // Release WAL_WRITE_LOCK by closing holder's stdin and waiting for clean exit.
+    drop(holder.stdin.take());
+    let holder_status = holder.wait().expect("wait for WAL_WRITE_LOCK holder");
+    assert!(
+        holder_status.success(),
+        "WAL_WRITE_LOCK holder exited abnormally: {holder_status:?}"
+    );
+
+    assert_run_failure(
+        &blocked_flush,
+        "flush while external holder owns WAL_WRITE_LOCK must fail",
+    );
+    let combined_err = format!("{}\n{}", blocked_flush.stdout, blocked_flush.stderr);
+    assert!(
+        !combined_err.contains("Published "),
+        "pre-publish WAL lock failure must not claim JSONL was published: {combined_err}"
+    );
+    assert_eq!(
+        fs::read(&jsonl_path).expect("read issues.jsonl after blocked flush"),
+        jsonl_before,
+        "issues.jsonl must remain untouched when WAL_WRITE_LOCK blocks pre-publish commit"
+    );
+    assert_eq!(
+        fs::read(&base_path).expect("read beads.base.jsonl after blocked flush"),
+        base_before,
+        "beads.base.jsonl must remain untouched when WAL_WRITE_LOCK blocks pre-publish commit"
+    );
+    assert_eq!(
+        history_path.exists().then(
+            || fs::read(&history_path).expect("read issues.history.jsonl after blocked flush")
+        ),
+        history_before,
+        "issues.history.jsonl must remain untouched when WAL_WRITE_LOCK blocks pre-publish commit"
+    );
+
+    // Once WAL_WRITE_LOCK clears, another local write followed by a plain
+    // `br sync --flush-only` must succeed with zero split or SYNC_CONFLICT.
+    assert_run_success(
+        &run_br(
+            &workspace,
+            ["create", "after-lock", "--no-auto-flush"],
+            "after_lock_create_644",
+        ),
+        "after_lock_create_644",
+    );
+    flush_and_assert_clean(&workspace, "recovery_flush_644");
+
+    let exported = read_jsonl_values(&jsonl_path, "issues.jsonl after recovery flush");
+    let titles: Vec<&str> = exported
+        .iter()
+        .filter_map(|issue| issue["title"].as_str())
+        .collect();
+    assert!(
+        titles.contains(&"seed")
+            && titles.contains(&"dirty-before-lock")
+            && titles.contains(&"after-lock"),
+        "recovered flush must export all three issues; got {titles:?}"
+    );
+    assert_eq!(
+        fs::read(&base_path).expect("read recovered base"),
+        fs::read(&jsonl_path).expect("read recovered jsonl"),
+        "beads.base.jsonl must match issues.jsonl after recovery flush"
+    );
+}
+
+/// GitHub #644: if a flush crashes AFTER committing its pending-flush receipt
+/// and renaming `issues.jsonl` but BEFORE `finalize_export` commits, a later
+/// local write followed by plain `br sync --flush-only` must recover cleanly,
+/// while an unrelated peer edit to `issues.jsonl` must still refuse with
+/// `SYNC_CONFLICT`.
+#[test]
+fn e2e_644_interrupted_post_rename_flush_recovers_without_bypassing_peer_edits() {
+    let _log = common::test_log(
+        "e2e_644_interrupted_post_rename_flush_recovers_without_bypassing_peer_edits",
+    );
+
+    let workspace = BrWorkspace::new();
+    assert_run_success(
+        &run_br(&workspace, ["init"], "init_644_crash"),
+        "init_644_crash",
+    );
+    assert_run_success(
+        &run_br(
+            &workspace,
+            ["create", "seed", "--no-auto-flush"],
+            "seed_644_crash",
+        ),
+        "seed_644_crash",
+    );
+    flush_and_assert_clean(&workspace, "seed_flush_644_crash");
+
+    assert_run_success(
+        &run_br(
+            &workspace,
+            ["create", "interrupted-flush-issue", "--no-auto-flush"],
+            "dirty_644_crash",
+        ),
+        "dirty_644_crash",
+    );
+
+    let beads_dir = workspace.root.join(".beads");
+    let db_path = beads_dir.join("beads.db");
+    let jsonl_path = beads_dir.join("issues.jsonl");
+
+    // Simulate a flush that recorded its pending-flush receipt and renamed
+    // `issues.jsonl`, then terminated before `finalize_export` committed.
+    {
+        let storage = SqliteStorage::open(&db_path).expect("open db for crash sim");
+        let config = ExportConfig {
+            beads_dir: Some(beads_dir.clone()),
+            is_default_path: true,
+            record_pending_flush_receipt: true,
+            ..Default::default()
+        };
+        export_to_jsonl(&storage, &jsonl_path, &config)
+            .expect("simulate pre-finalize flush rename");
+    }
+
+    // A follow-up local write (with default auto-import enabled!) and plain
+    // `br sync --flush-only` must succeed cleanly without `--force` or `--merge`.
+    assert_run_success(
+        &run_br(
+            &workspace,
+            ["create", "after-crash-issue", "--no-auto-flush"],
+            "after_crash_create_644",
+        ),
+        "after_crash_create_644",
+    );
+    flush_and_assert_clean(&workspace, "post_crash_recovery_flush_644");
+
+    let recovered = read_jsonl_values(&jsonl_path, "issues.jsonl after post-crash recovery");
+    let titles: Vec<&str> = recovered
+        .iter()
+        .filter_map(|issue| issue["title"].as_str())
+        .collect();
+    assert!(
+        titles.contains(&"seed")
+            && titles.contains(&"interrupted-flush-issue")
+            && titles.contains(&"after-crash-issue"),
+        "post-crash recovery flush must export all issues; got {titles:?}"
+    );
+
+    // Hostile control: if a peer modifies `issues.jsonl` after an interrupted
+    // flush, plain `br sync --flush-only` MUST still refuse with SYNC_CONFLICT.
+    assert_run_success(
+        &run_br(
+            &workspace,
+            ["create", "second-interrupted-issue", "--no-auto-flush"],
+            "second_dirty_644_crash",
+        ),
+        "second_dirty_644_crash",
+    );
+    {
+        let storage = SqliteStorage::open(&db_path).expect("open db for hostile crash sim");
+        let config = ExportConfig {
+            beads_dir: Some(beads_dir.clone()),
+            is_default_path: true,
+            record_pending_flush_receipt: true,
+            ..Default::default()
+        };
+        export_to_jsonl(&storage, &jsonl_path, &config)
+            .expect("simulate second pre-finalize flush rename");
+    }
+
+    let peer_edited = fs::read_to_string(&jsonl_path)
+        .expect("read jsonl for peer edit")
+        .replace("\"title\":\"seed\"", "\"title\":\"peer-edited-seed\"");
+    fs::write(&jsonl_path, peer_edited).expect("write peer-edited jsonl");
+
+    let refused = run_br(
+        &workspace,
+        ["sync", "--flush-only", "--json", "--no-auto-import"],
+        "peer_edit_refused_644",
+    );
+    assert_run_failure(
+        &refused,
+        "peer edit on top of an interrupted flush must still fail closed with SYNC_CONFLICT",
+    );
+    let refused_output = format!("{}\n{}", refused.stdout, refused.stderr);
+    assert!(
+        refused_output.contains("SYNC_CONFLICT")
+            || refused_output.contains("changed since")
+            || refused_output.contains("have not been imported"),
+        "expected SYNC_CONFLICT refusal after peer edit, got: {refused_output}"
+    );
+}

@@ -2827,6 +2827,8 @@ fn execute_flush(
         history: history_config,
         max_parallel_workers: args.export_parallelism.unwrap_or(0),
         expected_staged_output: None,
+        record_pending_flush_receipt: true,
+        pre_publish_portable_history: crate::sync::PrePublishPortableHistory::Explicit,
     };
 
     // Execute export
@@ -2836,6 +2838,7 @@ fn execute_flush(
             .get_metadata(METADATA_JSONL_CONTENT_HASH)?
             .as_deref()
             != Some(source.content_sha256())
+        && !crate::sync::source_matches_pending_flush_receipt(storage, source)?
     {
         // Check for JSONL-only IDs before running a full export comparison:
         // when JSONL carries an ID absent from both the database and pending
@@ -2895,7 +2898,6 @@ fn execute_flush(
         )?;
     }
     info!(path = %jsonl_path.display(), "Writing issues.jsonl");
-    crate::portable_history::publish_before_export(storage, jsonl_path)?;
     let (export_result, report) = export_to_jsonl_with_policy_expected_under_authority(
         storage,
         jsonl_path,
@@ -4863,6 +4865,8 @@ fn reconcile_pending_sync_merge_artifacts(
                     issue_count: receipt.jsonl_after_issue_count,
                     issue_hashes: receipt.jsonl_after_issue_hashes.clone(),
                 }),
+                record_pending_flush_receipt: false,
+                pre_publish_portable_history: crate::sync::PrePublishPortableHistory::None,
             };
             let expected_source = current_source.map_or(
                 ExpectedJsonlSourceRef::Missing,

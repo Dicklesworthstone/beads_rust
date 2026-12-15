@@ -4066,6 +4066,20 @@ pub struct ExpectedStagedExport {
     pub issue_hashes: AdditiveTableWitness,
 }
 
+/// Controls whether the exporter publishes the portable workflow-history
+/// companion immediately after durability checks succeed and before replacing
+/// `issues.jsonl` (#576, #644).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrePublishPortableHistory {
+    /// Caller manages workflow-history publication directly (or none needed).
+    #[default]
+    None,
+    /// Publish via [`crate::portable_history::publish_before_export`].
+    Explicit,
+    /// Publish via [`crate::portable_history::publish_before_automatic_export`].
+    Automatic,
+}
+
 /// Configuration for JSONL export.
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::struct_excessive_bools)]
@@ -4105,6 +4119,13 @@ pub struct ExportConfig {
     /// synced, captured, and structurally validated, but before any namespace
     /// operation can replace the live JSONL.
     pub expected_staged_output: Option<ExpectedStagedExport>,
+    /// Persist a durable pending-flush receipt in SQLite before renaming
+    /// `issues.jsonl` so WAL write-lock contention fails before modifying disk
+    /// and interrupted post-rename flushes recover cleanly (#644).
+    pub record_pending_flush_receipt: bool,
+    /// Publish the portable workflow-history companion after committing the
+    /// pre-publish SQLite receipt and before replacing `issues.jsonl` (#644).
+    pub pre_publish_portable_history: PrePublishPortableHistory,
 }
 
 /// Export error handling policy.
@@ -7625,6 +7646,7 @@ fn is_sync_merge_mutable_metadata_key(key: &str) -> bool {
     matches!(
         key,
         METADATA_SYNC_MERGE_PENDING
+            | METADATA_SYNC_FLUSH_PENDING
             | METADATA_JSONL_CONTENT_HASH
             | METADATA_JSONL_MTIME
             | METADATA_JSONL_SIZE
@@ -11891,10 +11913,11 @@ fn verify_tombstone_export_history(
     let unimported = storage.get_metadata(METADATA_JSONL_UNIMPORTED_SOURCE)?;
     let source_fully_certified = indexed_receipts
         && unimported.as_deref() == Some("false")
-        && storage
+        && (storage
             .get_metadata(METADATA_JSONL_CONTENT_HASH)?
             .as_deref()
-            == Some(source.content_sha256());
+            == Some(source.content_sha256())
+            || source_matches_pending_flush_receipt(storage, source)?);
     let mut baseline_receipts: Option<BTreeMap<String, String>> = None;
 
     let mut reader = source.reader();
@@ -12883,6 +12906,14 @@ fn export_to_jsonl_with_policy_expected_authority(
         database_authority.verify_database_authority()?;
     }
 
+    // Commit pending-flush intent in SQLite (and publish the workflow-history
+    // companion when requested) BEFORE renaming the staged file over live
+    // `issues.jsonl`. If SQLite's WAL write lock is held externally, this fails
+    // before mutating any file on disk; if a crash or lock failure interrupts
+    // finalization after rename, the receipt certifies the published bytes so a
+    // subsequent `br sync --flush-only` recovers cleanly (#644).
+    prepare_database_for_jsonl_publication(storage, output_path, &content_hash, config)?;
+
     let publication = publish_staged_jsonl_conditionally(
         &temp_path,
         temp_guard,
@@ -13049,6 +13080,91 @@ pub(crate) fn export_to_writer_with_policy_and_retention_at<W: Write>(
 
 /// Metadata key for the JSONL content hash.
 pub const METADATA_JSONL_CONTENT_HASH: &str = "jsonl_content_hash";
+/// Metadata key for a durable pre-publish flush receipt (#644).
+///
+/// Written in a SQLite write transaction immediately before `issues.jsonl` is
+/// replaced and cleared atomically inside [`record_verified_jsonl_witness_in_tx`]
+/// when finalization commits.
+pub const METADATA_SYNC_FLUSH_PENDING: &str = "sync_flush_pending_v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingFlushReceipt {
+    content_sha256: String,
+    previous_content_sha256: Option<String>,
+    recorded_at: String,
+}
+
+fn prepare_database_for_jsonl_publication(
+    storage: &SqliteStorage,
+    output_path: &Path,
+    content_hash: &str,
+    config: &ExportConfig,
+) -> Result<()> {
+    if config.record_pending_flush_receipt {
+        let previous_content_sha256 = storage
+            .get_metadata(METADATA_JSONL_CONTENT_HASH)?
+            .filter(|hash| !hash.trim().is_empty());
+        let receipt = PendingFlushReceipt {
+            content_sha256: content_hash.to_string(),
+            previous_content_sha256,
+            recorded_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        };
+        let receipt_json = serde_json::to_string(&receipt).map_err(|err| {
+            BeadsError::Config(format!(
+                "Failed to serialize pending flush receipt before publication: {err}"
+            ))
+        })?;
+        storage.set_metadata_shared(METADATA_SYNC_FLUSH_PENDING, &receipt_json)?;
+    }
+    match config.pre_publish_portable_history {
+        PrePublishPortableHistory::None => {}
+        PrePublishPortableHistory::Explicit => {
+            crate::portable_history::publish_before_export(storage, output_path)?;
+        }
+        PrePublishPortableHistory::Automatic => {
+            crate::portable_history::publish_before_automatic_export(storage, output_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn active_pending_flush_receipt(storage: &SqliteStorage) -> Result<Option<PendingFlushReceipt>> {
+    if storage
+        .get_metadata(METADATA_JSONL_UNIMPORTED_SOURCE)?
+        .as_deref()
+        == Some("true")
+    {
+        return Ok(None);
+    }
+    let Some(raw) = storage.get_metadata(METADATA_SYNC_FLUSH_PENDING)? else {
+        return Ok(None);
+    };
+    let Ok(receipt) = serde_json::from_str::<PendingFlushReceipt>(&raw) else {
+        return Ok(None);
+    };
+    let stored_hash = storage
+        .get_metadata(METADATA_JSONL_CONTENT_HASH)?
+        .filter(|hash| !hash.trim().is_empty());
+    if receipt.previous_content_sha256 != stored_hash {
+        return Ok(None);
+    }
+    Ok(Some(receipt))
+}
+
+pub(crate) fn pending_flush_receipt_matches_hash(
+    storage: &SqliteStorage,
+    observed_content_sha256: &str,
+) -> Result<bool> {
+    Ok(active_pending_flush_receipt(storage)?
+        .is_some_and(|receipt| receipt.content_sha256 == observed_content_sha256))
+}
+
+pub(crate) fn source_matches_pending_flush_receipt(
+    storage: &SqliteStorage,
+    source: &JsonlSourceSnapshot,
+) -> Result<bool> {
+    pending_flush_receipt_matches_hash(storage, source.content_sha256())
+}
 /// Local rows absent from the last imported source, preserved without
 /// scheduling automatic republication (branch switches and peer purges).
 const METADATA_IMPORT_OMITTED_IDS: &str = "import_omitted_ids";
@@ -13229,13 +13345,16 @@ pub(crate) fn verify_full_export_source_loaded(
         .as_deref()
         .is_none_or(|hash| hash.trim().is_empty())
         && source.content_sha256() == hex_encode(&Sha256::digest([]));
+    let matches_pending_flush = source_matches_pending_flush_receipt(storage, source)?;
     let unverified = (stored_hash.as_deref() != Some(source.content_sha256())
-        && !fresh_empty_source)
+        && !fresh_empty_source
+        && !matches_pending_flush)
         || storage
             .get_metadata(METADATA_JSONL_UNIMPORTED_SOURCE)?
             .as_deref()
             == Some("true")
         || (!fresh_empty_source
+            && !matches_pending_flush
             && !jsonl_row_receipt_version_is_trusted(
                 storage
                     .get_metadata(METADATA_JSONL_ROW_RECEIPT_VERSION)?
@@ -13295,6 +13414,7 @@ pub(crate) fn ensure_full_export_preserves_imported_omissions(
 
 fn automatic_full_export_previous_hash(
     storage: &SqliteStorage,
+    jsonl_path: &Path,
     jsonl_exists: bool,
     needs_flush: bool,
 ) -> Result<Option<String>> {
@@ -13311,6 +13431,11 @@ fn automatic_full_export_previous_hash(
         });
     }
     if jsonl_exists {
+        if let Some(receipt) = active_pending_flush_receipt(storage)?
+            && compute_jsonl_hash(jsonl_path)? == receipt.content_sha256
+        {
+            return Ok(Some(receipt.content_sha256));
+        }
         if !jsonl_row_receipt_version_is_trusted(
             storage
                 .get_metadata(METADATA_JSONL_ROW_RECEIPT_VERSION)?
@@ -13599,14 +13724,18 @@ fn compute_jsonl_newer_impl(storage: &SqliteStorage, jsonl_path: &Path) -> Resul
         .as_deref()
         == Some("true");
     let empty_untracked = !pending_source && stored_hash.is_none() && observed.size == 0;
-    let jsonl_newer = if pending_source {
-        true
+    let (jsonl_newer, matched_pending_flush) = if pending_source {
+        (true, false)
     } else if fast_witness_current {
-        false
+        (false, false)
     } else {
-        match stored_hash.as_deref() {
-            Some(stored_hash) => compute_jsonl_hash(jsonl_path)? != stored_hash,
-            None => true,
+        let current_hash = compute_jsonl_hash(jsonl_path)?;
+        if stored_hash.as_deref() == Some(current_hash.as_str()) {
+            (false, false)
+        } else if pending_flush_receipt_matches_hash(storage, &current_hash)? {
+            (false, true)
+        } else {
+            (true, false)
         }
     };
     let stored_size_matches =
@@ -13616,6 +13745,7 @@ fn compute_jsonl_newer_impl(storage: &SqliteStorage, jsonl_path: &Path) -> Resul
     let refresh_witness = match stored_hash {
         Some(content_hash)
             if !jsonl_newer
+                && !matched_pending_flush
                 && (!stored_mtime_matches || !stored_size_matches || fast_witness_stale) =>
         {
             Some(JsonlWitnessRefresh {
@@ -13708,6 +13838,7 @@ fn record_verified_jsonl_witness_in_tx(
     content_hash: &str,
 ) -> Result<()> {
     storage.set_metadata_in_tx(METADATA_JSONL_CONTENT_HASH, content_hash)?;
+    storage.delete_metadata_in_tx(METADATA_SYNC_FLUSH_PENDING)?;
     record_observed_jsonl_witness_in_tx(storage, observed)?;
     if let Some(fast) = encode_jsonl_fast_witness(observed, content_hash) {
         storage.set_metadata_in_tx(METADATA_JSONL_FAST_WITNESS, &fast)?;
@@ -14707,6 +14838,7 @@ fn jsonl_path_matches_snapshot(path: &Path, source: &JsonlSourceSnapshot) -> Res
 }
 
 fn try_write_existing_jsonl_replacements_atomically(
+    storage: Option<&SqliteStorage>,
     replacement_lines: &HashMap<String, String>,
     output_path: &Path,
     config: &ExportConfig,
@@ -14732,6 +14864,7 @@ fn try_write_existing_jsonl_replacements_atomically(
     }
 
     let (content_hash, exported_count) = write_existing_jsonl_replacements_atomically(
+        storage,
         replacement_lines,
         output_path,
         config,
@@ -14745,6 +14878,7 @@ fn try_write_existing_jsonl_replacements_atomically(
 }
 
 fn write_existing_jsonl_replacements_atomically(
+    storage: Option<&SqliteStorage>,
     replacement_lines: &HashMap<String, String>,
     output_path: &Path,
     config: &ExportConfig,
@@ -14850,6 +14984,9 @@ fn write_existing_jsonl_replacements_atomically(
     let staged = sync_jsonl_writer(writer)?;
     temp_guard.release_staging_lock()?;
     verify_staged_jsonl_temp(&temp_path, &content_hash, &expected_ids)?;
+    if let Some(storage) = storage {
+        prepare_database_for_jsonl_publication(storage, output_path, &content_hash, config)?;
+    }
     rename_jsonl_temp_output(&temp_path, temp_guard, output_path, config, jsonl_authority)?;
     verify_published_jsonl_matches_staged(output_path, staged, &content_hash)?;
 
@@ -14857,6 +14994,7 @@ fn write_existing_jsonl_replacements_atomically(
 }
 
 fn write_jsonl_lines_atomically(
+    storage: Option<&SqliteStorage>,
     lines_by_id: &BTreeMap<String, String>,
     output_path: &Path,
     config: &ExportConfig,
@@ -14893,6 +15031,9 @@ fn write_jsonl_lines_atomically(
     temp_guard.release_staging_lock()?;
     let expected_ids = lines_by_id.keys().cloned().collect::<Vec<_>>();
     verify_staged_jsonl_temp(&temp_path, &content_hash, &expected_ids)?;
+    if let Some(storage) = storage {
+        prepare_database_for_jsonl_publication(storage, output_path, &content_hash, config)?;
+    }
 
     rename_jsonl_temp_output(&temp_path, temp_guard, output_path, config, jsonl_authority)?;
     verify_published_jsonl_matches_staged(output_path, staged, &content_hash)?;
@@ -15068,6 +15209,7 @@ fn try_existing_line_auto_flush(
     }
 
     let result = try_write_existing_jsonl_replacements_atomically(
+        Some(storage),
         &changes.replacement_lines,
         jsonl_path,
         export_config,
@@ -15090,6 +15232,9 @@ fn try_existing_line_auto_flush(
                 });
             }
             finalize_incremental_auto_flush(storage, changes, None, None)?;
+            if export_config.pre_publish_portable_history == PrePublishPortableHistory::Automatic {
+                crate::portable_history::publish_before_automatic_export(storage, jsonl_path)?;
+            }
             Ok(Some(AutoFlushResult::default()))
         }
         ExistingJsonlReplacementWrite::Written {
@@ -15412,6 +15557,10 @@ fn try_incremental_auto_flush(
         return Ok(Some(AutoFlushResult::default()));
     }
 
+    if source_matches_pending_flush_receipt(storage, &source)? {
+        return Ok(None);
+    }
+
     let dirty_metadata = storage.get_dirty_issue_metadata()?;
     if dirty_metadata.is_empty() {
         return Ok(Some(AutoFlushResult::default()));
@@ -15480,10 +15629,14 @@ fn try_incremental_auto_flush(
             });
         }
         finalize_incremental_auto_flush(storage, &changes, None, None)?;
+        if export_config.pre_publish_portable_history == PrePublishPortableHistory::Automatic {
+            crate::portable_history::publish_before_automatic_export(storage, jsonl_path)?;
+        }
         return Ok(Some(AutoFlushResult::default()));
     }
 
     let content_hash = write_jsonl_lines_atomically(
+        Some(storage),
         &lines_by_id,
         jsonl_path,
         export_config,
@@ -15691,6 +15844,8 @@ pub fn auto_flush_with_authority(
         retention_days,
         export_as_of: Some(Utc::now()),
         history,
+        record_pending_flush_receipt: true,
+        pre_publish_portable_history: PrePublishPortableHistory::Automatic,
         ..Default::default()
     };
 
@@ -15719,12 +15874,6 @@ pub fn auto_flush_with_authority(
         retention_days,
         jsonl_authority,
     )?;
-
-    // Every automatic export publishes issues.history.jsonl before the issues
-    // it describes (GitHub #576): the post-command flush, routed commands and
-    // MCP alike. Exporting without it left the companion describing an older
-    // issues.jsonl, so a fresh clone replayed nothing for the changed rows.
-    crate::portable_history::publish_before_automatic_export(storage, jsonl_path)?;
 
     if !needs_flush {
         // The incremental path performs the merge-conflict-marker refusal on
@@ -15775,7 +15924,7 @@ pub fn auto_flush_with_authority(
 
     // Perform export
     let expected_previous_jsonl =
-        automatic_full_export_previous_hash(storage, jsonl_exists, needs_flush)?;
+        automatic_full_export_previous_hash(storage, jsonl_path, jsonl_exists, needs_flush)?;
     let (export_result, _report) = export_to_jsonl_with_policy_expected_authority(
         storage,
         jsonl_path,
@@ -40142,6 +40291,7 @@ transitions:
             let authority = blocking_jsonl_family_write_lock_with_timeout(&path, None).unwrap();
             if existing_line {
                 write_existing_jsonl_replacements_atomically(
+                    None,
                     &HashMap::from([(removed.id.clone(), line)]),
                     &path,
                     &config,
@@ -40151,6 +40301,7 @@ transitions:
                 .unwrap();
             } else {
                 write_jsonl_lines_atomically(
+                    None,
                     &BTreeMap::from([(removed.id.clone(), line)]),
                     &path,
                     &config,
@@ -40175,6 +40326,7 @@ transitions:
         removed.title = "Nonprivate scalar update".to_string();
         let authority = blocking_jsonl_family_write_lock_with_timeout(&path, None).unwrap();
         write_existing_jsonl_replacements_atomically(
+            None,
             &HashMap::from([(removed.id.clone(), serde_json::to_string(&removed).unwrap())]),
             &path,
             &config,
