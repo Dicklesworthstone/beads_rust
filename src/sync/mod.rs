@@ -21206,7 +21206,7 @@ fn snapshot_preserved_issue(
     if let Err(error) = storage.attach_close_attribution_for_preservation(&mut issue) {
         unreadable_relations.push(format!("closure attribution ({error})"));
     }
-    let labels = match storage.get_labels(issue_id) {
+    let labels = match storage.get_labels_for_preservation(issue_id) {
         Ok(labels) => Some(labels),
         Err(error) => {
             unreadable_relations.push(format!("labels ({error})"));

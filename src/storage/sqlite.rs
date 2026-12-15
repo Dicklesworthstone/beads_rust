@@ -15731,6 +15731,28 @@ impl SqliteStorage {
             .collect()
     }
 
+    /// Read labels directly from the `labels` table B-tree (`NOT INDEXED`) for
+    /// corruption preservation so a covering-index scan of
+    /// `sqlite_autoindex_labels_1` cannot mask a corrupted `labels` table page.
+    pub(crate) fn get_labels_for_preservation(&self, issue_id: &str) -> Result<Vec<String>> {
+        let rows = self.conn.query_with_params(
+            "SELECT label FROM labels NOT INDEXED WHERE issue_id = ? ORDER BY label",
+            &[SqliteValue::from(issue_id)],
+        )?;
+        rows.iter()
+            .map(|row| {
+                row.get(0)
+                    .and_then(SqliteValue::as_text)
+                    .map(String::from)
+                    .ok_or_else(|| {
+                        BeadsError::Config(format!(
+                            "labels row for {issue_id} has a missing or non-text label"
+                        ))
+                    })
+            })
+            .collect()
+    }
+
     /// Get labels for multiple issues efficiently.
     ///
     /// # Errors

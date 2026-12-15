@@ -2249,13 +2249,29 @@ fn read_refuses_corruption_until_explicit_repair_preserves_dirty_unflushed_issue
     let dirty_id = seed_dirty_issue_and_corrupt_db(&root);
     let before = hash_workspace(&root);
 
-    let refused = br_cmd(&root)
+    // `seed_dirty_issue_and_corrupt_db` corrupts page 2 (`sqlite_autoindex_issues_1`)
+    // while leaving the `issues` table (page 3) intact so explicit repair can
+    // still salvage the dirty row. Neither an ordinary scan (`br list`) nor a
+    // primary-key lookup that hits the corrupted page (`br show <dirty_id>`)
+    // may rebuild or mutate the workspace.
+    let scan = br_cmd(&root)
         .args(["list", "--json"])
         .output()
         .expect("br list spawned");
     assert!(
+        scan.status.success(),
+        "list scan should stay observational: {scan:?}"
+    );
+    assert_eq!(hash_workspace(&root), before);
+    assert!(!root.join(".beads/.br_recovery").exists());
+
+    let refused = br_cmd(&root)
+        .args(["show", &dirty_id, "--json"])
+        .output()
+        .expect("br show spawned");
+    assert!(
         !refused.status.success(),
-        "a read must refuse corrupt storage without rebuilding: {refused:?}"
+        "a read hitting corrupt storage must refuse without rebuilding: {refused:?}"
     );
     let error = parse_trailing_json(&String::from_utf8_lossy(&refused.stdout));
     assert!(

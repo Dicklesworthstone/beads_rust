@@ -4696,13 +4696,23 @@ fn preserved_state_for_doctor_rebuild(
             });
         }
     };
-    crate::sync::ensure_rebuild_preserves_comment_revisions(&storage, source)?;
+    let mut preflight_warnings = Vec::new();
+    if let Err(err) = crate::sync::ensure_rebuild_preserves_comment_revisions(&storage, source) {
+        if matches!(err, BeadsError::Database(_)) && !is_database_unavailable_failure(&err) {
+            preflight_warnings.push(format!(
+                "comment revision preservation could not be verified because comments could not be read: {err}"
+            ));
+        } else {
+            return Err(err);
+        }
+    }
     let crate::sync::UnflushedStateSnapshot {
         tombstones: mut tombstone_snapshot,
         dirty: dirty_snapshot,
-        warnings,
+        mut warnings,
         ..
     } = snapshot_unflushed_state(&storage);
+    warnings.extend(preflight_warnings);
     drop(storage);
     if tombstone_snapshot.is_empty() && dirty_snapshot.is_empty() {
         return Ok(DoctorPreservedState {
