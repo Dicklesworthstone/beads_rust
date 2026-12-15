@@ -185,6 +185,11 @@ fn run(mut cli: Cli, json_error_mode: bool) -> Result<i32> {
     if storage_enabled
         && !matches!(cli.command, Commands::Doctor(_))
         && !inspects_legacy_database_without_recovery(&cli.command)
+        && (command_needs_write_lock
+            || should_preopen_storage
+            || command_supports_auto_import
+            || supports_read_only_fast_open(&cli.command)
+            || pending_merge_disposition == PendingMergeStartupDisposition::Refuse)
         && let Some((beads_dir, paths)) = ctx.beads_dir.as_deref().zip(ctx.paths.as_ref())
     {
         // Give ordinary commands the retained run's recovery instruction

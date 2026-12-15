@@ -567,7 +567,7 @@ mod incomplete_transitions {
                 schema19_authority_rows(&self.db, Some(&self.source_rows)),
                 self.source_rows
             );
-            self.assert_diagnostic_access_after_recovery();
+            self.assert_diagnostic_access_after_recovery(current_schema_version());
             schema19_json(&run_br(
                 &self.workspace,
                 ["stats", "--json"],
@@ -606,7 +606,7 @@ mod incomplete_transitions {
             );
         }
 
-        fn assert_diagnostic_access_after_recovery(&self) {
+        fn assert_diagnostic_access_after_recovery(&self, expected_schema_version: u32) {
             let before = schema19_tracker_files(&self.beads);
             let info = schema19_json(&run_br(
                 &self.workspace,
@@ -617,7 +617,7 @@ mod incomplete_transitions {
             assert_eq!(info["config"][CONFIG_KEY], CONFIG_SENTINEL);
             assert_eq!(
                 info["schema"]["schema_version"],
-                current_schema_version().to_string()
+                expected_schema_version.to_string()
             );
             assert!(info["projections"].is_object());
             assert!(info.get("database_inspection_error").is_none());
@@ -880,7 +880,7 @@ mod incomplete_transitions {
                 fixture.source_files.get(Path::new(name))
             );
         }
-        fixture.assert_diagnostic_access_after_recovery();
+        fixture.assert_diagnostic_access_after_recovery(19);
         // Undo restores the released layout. Its completed receipt must allow
         // a fresh explicit upgrade and subsequent ordinary reads and writes.
         let replanned = schema19_json(&run_br(

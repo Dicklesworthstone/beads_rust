@@ -853,11 +853,29 @@ fn assert_automatic_import_keeps_orphans(workspace: &mut BrWorkspace, db: &Path,
         assert!(message.contains(expected), "missing {expected}: {message}");
     }
     assert!(message.contains("permanently delete"), "{message}");
-    assert_eq!(
-        raw_database_records(db),
-        before,
-        "refused import changed raw database state"
-    );
+    let mut after = raw_database_records(db);
+    // The first canonical writable open after `doctor migrate-schema heal`
+    // may cache the derived `runtime_schema_witness_v1` cookie entry in
+    // `metadata`; every other metadata row and every other table must remain
+    // strictly untouched when automatic import refuses.
+    if let (Some(before_meta), Some(after_meta)) =
+        (before.get("metadata"), after.get_mut("metadata"))
+        && after_meta.len() == before_meta.len() + 1
+        && after_meta[..before_meta.len()] == before_meta[..]
+        && !before_meta.iter().any(|row| {
+            row.get(1).and_then(SqliteValue::as_text) == Some("runtime_schema_witness_v1")
+        })
+        && after_meta.last().is_some_and(|row| {
+            row.get(1).and_then(SqliteValue::as_text) == Some("runtime_schema_witness_v1")
+                && row
+                    .get(2)
+                    .and_then(SqliteValue::as_text)
+                    .is_some_and(|val| val.starts_with("schema-") && val.contains(".cookie-"))
+        })
+    {
+        after_meta.pop();
+    }
+    assert_eq!(after, before, "refused import changed raw database state");
     assert_eq!(
         fs::read(jsonl).unwrap(),
         source,
@@ -1634,11 +1652,27 @@ fn schema17_migration_preserves_capacity_occupancy_and_history() {
         "{}",
         result.stderr
     );
+    let created_id = json_stdout(&result.stdout)["id"]
+        .as_str()
+        .expect("created issue id")
+        .to_owned();
     assert_eq!(header_user_version(&db), current_version());
     assert_migration_kept_records(&db, &records);
     assert_eq!(
-        query_copy(&db, "SELECT * FROM capacity_occupancy ORDER BY issue_id"),
+        query_copy(
+            &db,
+            &format!(
+                "SELECT * FROM capacity_occupancy WHERE issue_id != '{created_id}' ORDER BY issue_id"
+            ),
+        ),
         occupancy
+    );
+    assert_eq!(
+        query_copy(
+            &db,
+            &format!("SELECT issue_id FROM capacity_occupancy WHERE issue_id = '{created_id}'"),
+        ),
+        vec![vec![SqliteValue::from(created_id)]]
     );
     assert_eq!(fs::read(beads_dir.join("issues.jsonl")).unwrap(), jsonl);
     assert!(beads_dir.join(".br_recovery/schema-migrations").is_dir());

@@ -2042,15 +2042,19 @@ fn schema19_workflows_unreviewed_core_layouts_refuse_without_losing_columns() {
         assert_eq!(schema19_tracker_files(&beads), source);
         assert_eq!(workflow_schema19_authority(&db), before);
 
-        // Establish the engine's frame-free WAL before testing refused
-        // writers; all subsequent durable bytes, including this WAL, must
-        // remain exact. Coordination files are not authoritative records.
+        // Establish the engine's baseline WAL before testing refused writers;
+        // edit_schema19_fixture leaves committed WAL frames in place, so the
+        // baseline open must neither alter beads.db nor append new WAL frames.
         let baseline = Connection::open(db.to_string_lossy().into_owned()).unwrap();
         baseline.query("SELECT 1").unwrap();
         baseline.close().unwrap();
         assert_eq!(fs::read(&db).unwrap(), source[Path::new("beads.db")]);
         let wal = fs::read(beads.join("beads.db-wal")).expect("writer baseline WAL");
-        assert!(matches!(wal.len(), 0 | 32), "baseline WAL contains frames");
+        if let Some(source_wal) = source.get(Path::new("beads.db-wal")) {
+            assert_eq!(wal, *source_wal, "baseline open modified fixture WAL");
+        } else {
+            assert!(matches!(wal.len(), 0 | 32), "baseline WAL contains frames");
+        }
         let durable = workflow_schema19_durable_files(&workspace);
         for args in [
             vec!["sync", "--import-only", "--json"],

@@ -136,6 +136,14 @@ pub struct StaleSchemaAudit {
     restorable: Vec<PreservedIssue>,
 }
 
+/// Schema versions eligible for automatic in-place upgrade during ordinary
+/// mutating startup. Schema 19 and newer carry the explicit-upgrade contract
+/// (`br doctor migrate-schema`): ordinary writers refuse and direct operators
+/// to review and apply the migration explicitly (#596).
+fn automatic_migration_allowed(from_version: u32) -> bool {
+    REVIEWED_MIGRATION_SOURCE_VERSIONS.contains(&from_version) && from_version < 19
+}
+
 impl StaleSchemaAudit {
     /// True when the database has no unrepresented issue or auxiliary state.
     #[must_use]
@@ -152,12 +160,13 @@ impl StaleSchemaAudit {
         !self.orphan_relations.is_empty()
     }
 
-    /// Whether an automatic heal may be attempted. Reviewed migrations have
-    /// their own raw-row preservation checks and do not need a JSONL audit.
+    /// Whether an automatic heal may be attempted. Reviewed migrations for
+    /// pre-19 schemas have their own raw-row preservation checks and do not
+    /// need a JSONL audit; schema 19+ require explicit `br doctor migrate-schema`.
     /// This is not permission to rebuild after a migration fails.
     #[must_use]
     pub fn automatic_heal_allowed(&self) -> bool {
-        REVIEWED_MIGRATION_SOURCE_VERSIONS.contains(&self.from_version)
+        automatic_migration_allowed(self.from_version)
     }
 
     fn orphan_summary(&self) -> String {
@@ -1205,10 +1214,14 @@ pub fn heal_stale_schema(ctx: &HealContext<'_>, mode: HealMode) -> Result<HealRe
         }));
     };
 
-    // GH #551: the strict legacy decoder proves JSONL rebuildability, not
-    // migration safety. Empty labels, NULL relation owners, BLOBs and legacy
-    // scalar encodings can be kept by the reviewed raw-row migration even
-    // when they cannot be represented by the current Issue/JSONL model.
+    // GH #551 / #596: the strict legacy decoder proves JSONL rebuildability,
+    // not migration safety. Pre-19 reviewed schemas upgrade automatically on
+    // mutating startup; schema 19+ follow the explicit-upgrade contract and
+    // must refuse automatic migration until an operator runs `br doctor
+    // migrate-schema`.
+    if mode == HealMode::Automatic && !automatic_migration_allowed(from_version) {
+        return Err(automatic_migration_refusal(from_version, None));
+    }
     let mut migration_refusal_reason = None;
     if REVIEWED_MIGRATION_SOURCE_VERSIONS.contains(&from_version) {
         let migration = super::schema_migration::MigrationContext {
@@ -1279,6 +1292,10 @@ pub fn heal_stale_schema(ctx: &HealContext<'_>, mode: HealMode) -> Result<HealRe
 fn automatic_migration_refusal(from_version: u32, source: Option<BeadsError>) -> BeadsError {
     let why = if source.is_some() {
         "the reviewed lossless migration did not complete".to_owned()
+    } else if REVIEWED_MIGRATION_SOURCE_VERSIONS.contains(&from_version) {
+        format!(
+            "schema {from_version} requires an explicit reviewed migration via `br doctor migrate-schema`"
+        )
     } else {
         format!("no reviewed lossless migration exists for schema {from_version}")
     };
@@ -1409,8 +1426,7 @@ fn emit_migration_dry_run_without_audit(
                 "audit_error": error.to_string(),
                 "from_version": from_version,
                 "to_version": current_version(),
-                "automatic_heal_allowed": eligible
-                    && REVIEWED_MIGRATION_SOURCE_VERSIONS.contains(&from_version),
+                "automatic_heal_allowed": eligible && automatic_migration_allowed(from_version),
                 "automatic_rebuild_allowed": false,
                 "migration_eligible": eligible,
                 "plan_token": plan.and_then(|plan| plan.plan_token.as_deref()),
