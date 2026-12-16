@@ -818,6 +818,82 @@ fn assert_read_only_source_unchanged(
         .assert_unchanged(fixture);
 }
 
+fn expects_observational_read_import_refusal(fixture: &FixtureWorkspace) -> bool {
+    matches!(
+        fixture.metadata.outcome_for("sync --status"),
+        Some(
+            WorkspaceFailureCommandOutcome::StatusJsonlNewer
+                | WorkspaceFailureCommandOutcome::StatusDiverged
+        )
+    )
+}
+
+fn assert_read_only_import_refusal(
+    fixture: &FixtureWorkspace,
+    command: &[&str],
+    label: &str,
+) -> Value {
+    let before = retained_tree_bytes(&fixture.beads_dir);
+    let mut default_args = command.to_vec();
+    default_args.push("--json");
+    let refused = run_br(
+        &fixture.workspace,
+        default_args,
+        &format!("{label}_default_refusal"),
+    );
+    assert_eq!(
+        refused.status.code(),
+        Some(6),
+        "{label}: expected observational read refusal for changed JSONL: {refused:?}"
+    );
+    let error: Value = serde_json::from_str(&refused.stdout)
+        .unwrap_or_else(|err| panic!("{label}: expected one JSON error: {err}; {refused:?}"));
+    assert_eq!(error["error"]["code"], "SYNC_CONFLICT", "{label}: {error}");
+    let message = error["error"]["message"]
+        .as_str()
+        .expect("observational read refusal message");
+    for detail in [
+        "Read-only command found JSONL changes requiring import",
+        "br sync --import-only",
+        "--allow-stale",
+        "--no-auto-import",
+    ] {
+        assert!(
+            message.contains(detail),
+            "{label}: missing {detail:?} in observational read refusal: {message}"
+        );
+    }
+    assert!(
+        message.contains(&fixture.beads_dir.display().to_string()),
+        "{label}: refusal must identify the beads workspace: {message}"
+    );
+    assert_eq!(
+        retained_tree_bytes(&fixture.beads_dir),
+        before,
+        "{label}: observational read refusal must not mutate tracker files"
+    );
+
+    let mut stale_args = command.to_vec();
+    stale_args.extend(["--allow-stale", "--json"]);
+    let stale_run = run_br(
+        &fixture.workspace,
+        stale_args,
+        &format!("{label}_allow_stale"),
+    );
+    assert!(
+        stale_run.status.success(),
+        "{label} with --allow-stale failed: stdout={} stderr={}",
+        stale_run.stdout,
+        stale_run.stderr
+    );
+    assert_eq!(
+        retained_tree_bytes(&fixture.beads_dir),
+        before,
+        "{label} with --allow-stale must remain observational"
+    );
+    parse_stdout_json(&stale_run, &format!("{label} --allow-stale"))
+}
+
 fn assert_read_only_header_refusal(fixture: &FixtureWorkspace, command: &[&str], label: &str) {
     for explicit_flags in [false, true] {
         let before = retained_tree_bytes(&fixture.beads_dir);
@@ -1322,48 +1398,75 @@ fn assert_surface_outcome(
 }
 
 fn assert_core_read_success(fixture: &FixtureWorkspace) {
+    let observational_refusal = expects_observational_read_import_refusal(fixture);
+
     let list_workspace = fixture_workspace(&fixture.metadata.name);
-    let list = run_br(
-        &list_workspace.workspace,
-        ["list", "--json"],
-        &surface_label(&fixture.metadata.name, "core_list"),
-    );
-    assert!(
-        list.status.success(),
-        "{} list --json failed: {}",
-        fixture.metadata.name,
-        list.stderr
-    );
-    let list_json = parse_stdout_json(&list, &format!("{} core list", fixture.metadata.name));
+    let list_json = if observational_refusal {
+        assert_read_only_import_refusal(
+            &list_workspace,
+            &["list"],
+            &surface_label(&fixture.metadata.name, "core_list"),
+        )
+    } else {
+        let list = run_br(
+            &list_workspace.workspace,
+            ["list", "--json"],
+            &surface_label(&fixture.metadata.name, "core_list"),
+        );
+        assert!(
+            list.status.success(),
+            "{} list --json failed: {}",
+            fixture.metadata.name,
+            list.stderr
+        );
+        parse_stdout_json(&list, &format!("{} core list", fixture.metadata.name))
+    };
     let issue_id = first_issue_id(&list_json);
 
     let ready_workspace = fixture_workspace(&fixture.metadata.name);
-    let ready = run_br(
-        &ready_workspace.workspace,
-        ["ready", "--json"],
-        &surface_label(&fixture.metadata.name, "core_ready"),
-    );
-    assert!(
-        ready.status.success(),
-        "{} ready --json failed: {}",
-        fixture.metadata.name,
-        ready.stderr
-    );
-    let _ready_json = parse_stdout_json(&ready, &format!("{} core ready", fixture.metadata.name));
+    if observational_refusal {
+        let _ready_json = assert_read_only_import_refusal(
+            &ready_workspace,
+            &["ready"],
+            &surface_label(&fixture.metadata.name, "core_ready"),
+        );
+    } else {
+        let ready = run_br(
+            &ready_workspace.workspace,
+            ["ready", "--json"],
+            &surface_label(&fixture.metadata.name, "core_ready"),
+        );
+        assert!(
+            ready.status.success(),
+            "{} ready --json failed: {}",
+            fixture.metadata.name,
+            ready.stderr
+        );
+        let _ready_json =
+            parse_stdout_json(&ready, &format!("{} core ready", fixture.metadata.name));
+    }
 
     let show_workspace = fixture_workspace(&fixture.metadata.name);
-    let show = run_br(
-        &show_workspace.workspace,
-        ["show", &issue_id, "--json"],
-        &surface_label(&fixture.metadata.name, "core_show"),
-    );
-    assert!(
-        show.status.success(),
-        "{} show --json failed: {}",
-        fixture.metadata.name,
-        show.stderr
-    );
-    let _show_json = parse_stdout_json(&show, &format!("{} core show", fixture.metadata.name));
+    if observational_refusal {
+        let _show_json = assert_read_only_import_refusal(
+            &show_workspace,
+            &["show", &issue_id],
+            &surface_label(&fixture.metadata.name, "core_show"),
+        );
+    } else {
+        let show = run_br(
+            &show_workspace.workspace,
+            ["show", &issue_id, "--json"],
+            &surface_label(&fixture.metadata.name, "core_show"),
+        );
+        assert!(
+            show.status.success(),
+            "{} show --json failed: {}",
+            fixture.metadata.name,
+            show.stderr
+        );
+        let _show_json = parse_stdout_json(&show, &format!("{} core show", fixture.metadata.name));
+    }
 
     if fixture
         .metadata
@@ -1470,21 +1573,31 @@ fn assert_core_write_success(
         );
     }
 
-    let show = run_br(
-        &fixture.workspace,
-        ["show", &issue_id, "--json"],
-        &surface_label(&fixture.metadata.name, "core_show_created"),
-    );
-    assert!(
-        show.status.success(),
-        "{} show after create failed: {}",
-        fixture.metadata.name,
-        show.stderr
-    );
-    let _show_json = parse_stdout_json(
-        &show,
-        &format!("{} core show after create", fixture.metadata.name),
-    );
+    if fixture.metadata.outcome_for("sync --import-only")
+        == Some(WorkspaceFailureCommandOutcome::FailsConflictMarkers)
+    {
+        let _show_json = assert_read_only_import_refusal(
+            fixture,
+            &["show", &issue_id],
+            &surface_label(&fixture.metadata.name, "core_show_created"),
+        );
+    } else {
+        let show = run_br(
+            &fixture.workspace,
+            ["show", &issue_id, "--json"],
+            &surface_label(&fixture.metadata.name, "core_show_created"),
+        );
+        assert!(
+            show.status.success(),
+            "{} show after create failed: {}",
+            fixture.metadata.name,
+            show.stderr
+        );
+        let _show_json = parse_stdout_json(
+            &show,
+            &format!("{} core show after create", fixture.metadata.name),
+        );
+    }
 
     let update = run_br(
         &fixture.workspace,
@@ -1611,6 +1724,15 @@ fn workspace_failure_replay_manifest_expectations_hold_on_fresh_copies() {
                 assert_read_only_header_refusal(
                     &workspace,
                     &["sync", "--status"],
+                    &surface_label(&fixture.metadata.name, &expectation.surface),
+                );
+            } else if expectation.surface == "startup/open"
+                && expectation.outcome == WorkspaceFailureCommandOutcome::Success
+                && expects_observational_read_import_refusal(&workspace)
+            {
+                let _list_json = assert_read_only_import_refusal(
+                    &workspace,
+                    &["list"],
                     &surface_label(&fixture.metadata.name, &expectation.surface),
                 );
             } else {
