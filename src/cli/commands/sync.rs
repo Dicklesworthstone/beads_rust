@@ -3916,8 +3916,14 @@ fn execute_import(
     if !args.force && !args.rebuild {
         let last_import_time = storage.get_metadata(METADATA_LAST_IMPORT_TIME)?;
         let stored_hash = storage.get_metadata(METADATA_JSONL_CONTENT_HASH)?;
+        let unimported_source = storage
+            .get_metadata(crate::sync::METADATA_JSONL_UNIMPORTED_SOURCE)?
+            .as_deref()
+            == Some("true");
 
-        if let (Some(import_time), Some(stored)) = (last_import_time, stored_hash) {
+        if !unimported_source
+            && let (Some(import_time), Some(stored)) = (last_import_time, stored_hash)
+        {
             // Check if JSONL content hash matches
             let current_hash = source_content_hash.clone();
             let coverage_probe = if current_hash == stored {

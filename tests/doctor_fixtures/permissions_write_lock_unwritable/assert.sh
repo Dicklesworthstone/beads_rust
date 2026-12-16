@@ -48,8 +48,9 @@ case "$stage" in
     fi
 
     out=$("$tool_bin" doctor --json 2>/dev/null) || true
-    # The startup error names the lock as "write lock" (pre-#412) or
-    # "workspace write lock" (post-#412 family-authority split); accept both.
+    # Plain `br doctor --json` is observational and inspects `.write.lock`
+    # without acquiring it at startup; mutating `--repair` exercises the
+    # startup write-lock open refusal in `post_repair`.
     echo "$out" | jq -e '
       .ok == false
       and .workspace_health == "degraded"
@@ -60,9 +61,7 @@ case "$stage" in
         | select(.details.remediation
             | contains("chmod u+w")
               and contains("preserve the existing lock file")
-              and (test("remove|unlink"; "i") | not))
-        | select(.details.startup_error
-            | (contains("Failed to open") and contains("write lock"))))
+              and (test("remove|unlink"; "i") | not)))
     ' >/dev/null || {
       echo "ASSERT FAIL[$stage]: plain doctor did not emit permissions.write_lock diagnostic" >&2
       echo "$out" | jq '.' >&2

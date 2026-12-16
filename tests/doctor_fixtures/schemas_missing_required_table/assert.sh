@@ -60,8 +60,8 @@ with tempfile.TemporaryDirectory(prefix="br-doctor-fixture-inspect-") as tempora
             Path(str(copied_db) + suffix).write_bytes(after[source])
     connection = sqlite3.connect(copied_db)
     try:
-        require(connection.execute("PRAGMA user_version").fetchone() == (19,),
-                "fixture no longer declares current schema 19")
+        require(connection.execute("PRAGMA user_version").fetchone() == (21,),
+                "fixture no longer declares current schema 21")
         if fixture_kind == "column":
             columns = [row[1] for row in connection.execute("PRAGMA table_info(comments)")]
             require("text" not in columns, "comments.text was silently recreated")
@@ -99,7 +99,7 @@ assert_refusal() {
     and .gate == "schema_current_layout_unsupported"
     and .evidence.gate == "schema_current_layout_unsupported"
     and .evidence.finding == "schema.runtime"
-    and .evidence.user_version == 19
+    and .evidence.user_version == 21
     and .evidence.runtime_compatible == false
     and .evidence.layout_classification == "unsupported_current_layout"
     and .evidence.dry_run == false

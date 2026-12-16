@@ -7846,7 +7846,32 @@ pub(crate) fn external_project_name_from_config_key(key: &str) -> Option<&str> {
 pub(crate) fn canonical_config_key(key: &str) -> String {
     let key = key.trim();
     external_project_name_from_config_key(key).map_or_else(
-        || key.to_lowercase().replace('-', "_"),
+        || {
+            let normalized = key.to_lowercase().replace('-', "_");
+            match normalized.as_str() {
+                // Dotted environment-variable spellings (e.g. `BD_SYNC_AUTO_FLUSH`
+                // -> `sync.auto.flush`) must resolve to the same canonical key as
+                // CLI/YAML spellings (`sync.auto_flush`) so higher-precedence
+                // layers overwrite them cleanly during `ConfigLayer::merge_from`.
+                "sync.auto.flush" => "sync.auto_flush".to_string(),
+                "sync.auto.import" => "sync.auto_import".to_string(),
+                "sync.history.enabled" => "sync.history_enabled".to_string(),
+                "sync.history.max.backups" => "sync.history_max_backups".to_string(),
+                "sync.history.max.age.days" => "sync.history_max_age_days".to_string(),
+                "no.db" => "no_db".to_string(),
+                "no.daemon" => "no_daemon".to_string(),
+                "no.auto.flush" => "no_auto_flush".to_string(),
+                "no.auto.import" => "no_auto_import".to_string(),
+                "no.history" => "no_history".to_string(),
+                "lock.timeout" => "lock_timeout".to_string(),
+                "flush.debounce" => "flush_debounce".to_string(),
+                "remote.sync.interval" => "remote_sync_interval".to_string(),
+                "no.git.ops" => "no_git_ops".to_string(),
+                "no.push" => "no_push".to_string(),
+                "claim.exclusive" => "claim_exclusive".to_string(),
+                _ => normalized,
+            }
+        },
         |project| format!("external_projects.{project}"),
     )
 }
@@ -9371,6 +9396,31 @@ labels:
             Some(true),
             "CLI --no-auto-flush should override project config sync.auto_flush=true"
         );
+    }
+
+    #[test]
+    fn cli_no_auto_flush_and_import_override_dotted_env_variants() {
+        // Environment variables like `BD_SYNC_AUTO_FLUSH=true` expand to
+        // `sync.auto.flush`. CLI overrides (`--no-auto-flush`,
+        // `--no-auto-import`) must overwrite that canonical entry rather than
+        // leaving a lower-sorting dotted sibling key in the merged startup map.
+        let mut env_layer = ConfigLayer::default();
+        for variant in env_key_variants("sync_auto_flush") {
+            insert_key_value(&mut env_layer, &variant, "true".to_string());
+        }
+        for variant in env_key_variants("sync_auto_import") {
+            insert_key_value(&mut env_layer, &variant, "true".to_string());
+        }
+        let cli_layer = CliOverrides {
+            no_auto_flush: Some(true),
+            no_auto_import: Some(true),
+            ..CliOverrides::default()
+        }
+        .as_layer();
+
+        let merged = ConfigLayer::merge_layers(&[env_layer, cli_layer]);
+        assert_eq!(no_auto_flush_from_layer(&merged), Some(true));
+        assert_eq!(no_auto_import_from_layer(&merged), Some(true));
     }
 
     #[test]

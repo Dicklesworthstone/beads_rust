@@ -522,6 +522,28 @@ pub struct DatabaseFamilyWriteLock {
     total_timeout_ms: u64,
 }
 
+impl Drop for DatabaseFamilyWriteLock {
+    #[allow(clippy::incompatible_msrv)]
+    fn drop(&mut self) {
+        // Explicitly unlock before closing so a sibling thread's concurrent
+        // `fork..exec` window cannot briefly retain the kernel open-file-
+        // description lock (OFD byte-range on the DB inode, whole-file `flock`
+        // on the lock sidecars) past authority handoff.
+        let authority = self
+            .database_authority
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(lock) = authority.lock.as_ref() {
+            let _ = db_inode_lock::unlock_database_inode(lock);
+        }
+        for retired in &authority.retired_locks {
+            let _ = db_inode_lock::unlock_database_inode(retired);
+        }
+        let _ = self.authority_lock.unlock();
+        let _ = self.workspace_lock.unlock();
+    }
+}
+
 /// Stable canonical-path authority for an atomically replaced JSONL export.
 ///
 /// Unlike a SQLite database, JSONL export intentionally renames a fresh inode
@@ -536,6 +558,13 @@ pub struct JsonlFamilyWriteLock {
     routed_jsonl_path: PathBuf,
     canonical_jsonl_path: PathBuf,
     pinned_jsonl_name: PinnedJsonlName,
+}
+
+impl Drop for JsonlFamilyWriteLock {
+    #[allow(clippy::incompatible_msrv)]
+    fn drop(&mut self) {
+        let _ = self.authority_lock.unlock();
+    }
 }
 
 impl JsonlFamilyWriteLock {
@@ -13181,7 +13210,7 @@ const METADATA_JSONL_ROW_RECEIPT_VERSION: &str = "jsonl_row_receipt_version";
 // Version 3 stores those same raw-wire receipts in a dedicated indexed table, so
 // a one-issue mutation does not deserialize/rewrite the entire map (#559).
 const CURRENT_JSONL_ROW_RECEIPT_VERSION: &str = "3";
-const METADATA_JSONL_UNIMPORTED_SOURCE: &str = "jsonl_unimported_source";
+pub(crate) const METADATA_JSONL_UNIMPORTED_SOURCE: &str = "jsonl_unimported_source";
 
 fn jsonl_row_receipt_version_is_trusted(version: Option<&str>) -> bool {
     // Versions 2 and 3 carry the same guarded-import authority. Only their
@@ -17407,7 +17436,9 @@ fn skipped_automatic_import_preserves_source(
 ) -> bool {
     let mut retained = stored.clone();
     let mut expected = incoming.clone();
-    if stored.status == crate::model::Status::Tombstone {
+    if stored.status == crate::model::Status::Tombstone
+        && incoming.status == crate::model::Status::Tombstone
+    {
         expected.id = target_id.to_string();
         return merge_tombstone_history(&expected, stored).is_ok_and(|joined| {
             skipped_import_matches_stored_issue(Some(stored), target_id, &joined)

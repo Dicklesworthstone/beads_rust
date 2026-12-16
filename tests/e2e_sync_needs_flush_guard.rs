@@ -687,6 +687,12 @@ fn implicit_import_combines_comments_with_non_advancing_issue_timestamps() {
         let before: Issue = serde_json::from_value(shared.clone()).expect("local comment row");
         assert_eq!(before.comments.len(), 1);
         let mut peer_comment = shared["comments"][0].clone();
+        // Drop the local comment's schema-21 revision envelope before mutating
+        // author/text/created_at so the peer comment represents a distinct
+        // unversioned peer comment colliding only on database-local comment ID.
+        if let Some(obj) = peer_comment.as_object_mut() {
+            obj.remove("revision");
+        }
         peer_comment["author"] = Value::from("Peer");
         peer_comment["text"] = Value::from("Peer comment survives");
         peer_comment["created_at"] = Value::from("2021-01-01T00:00:00Z");
@@ -2723,33 +2729,56 @@ fn fresh_clone_rebuild_restores_workflow_history_from_the_companion() {
     let gate_history = "SELECT g.from_status, g.to_status, g.gate, g.provider, g.passed, g.note, \
          g.recorded_by, g.recorded_at, e.event_type, e.new_value FROM gate_result_history g \
          LEFT JOIN events e ON e.id = g.status_revision WHERE g.issue_id = ? ORDER BY g.id";
-    for (sql, expected_rows) in [
+    for (sql, expected_rows, sanitize_commented) in [
         (
             "SELECT event_type, actor, old_value, new_value, comment, created_at, agent_name, \
              harness, model FROM events WHERE issue_id = ? ORDER BY id",
             None,
+            true,
         ),
         (
             "SELECT gate, provider, passed, note, recorded_by, recorded_at FROM gate_results \
              WHERE issue_id = ? ORDER BY gate, provider",
             Some(1),
+            false,
         ),
         // The gate's status revision points at the equivalent local event.
-        (gate_history, Some(1)),
+        (gate_history, Some(1), false),
         (
             "SELECT closed_by_agent_name, closed_by_harness, closed_by_model, bypassed_policy, \
              bypass_reason, policy_gates_fired, recorded_at FROM close_metadata \
              WHERE issue_id = ?",
             Some(1),
+            false,
         ),
     ] {
-        let original = issue_rows(&local, sql, &id);
+        let mut original = issue_rows(&local, sql, &id);
         assert!(!original.is_empty(), "{sql}");
         if let Some(count) = expected_rows {
             assert_eq!(original.len(), count, "{sql}");
         }
+        // Portable workflow history intentionally omits comment bodies from
+        // `commented` events (#605) so redacted/deleted comments cannot be
+        // restored through the history companion; live comments stay in the
+        // `comments` table.
+        if sanitize_commented {
+            for row in &mut original {
+                if row.first() == Some(&SqliteValue::from("commented")) {
+                    row[4] = SqliteValue::Null;
+                }
+            }
+        }
         assert_eq!(issue_rows(&peer, sql, &id), original, "{sql}");
     }
+    assert_eq!(
+        issue_rows(
+            &peer,
+            "SELECT author, text FROM comments WHERE issue_id = ? ORDER BY id",
+            &id
+        ),
+        vec![vec![SqliteValue::from("a"), SqliteValue::from("note")]],
+        "comment text itself must still round-trip via issues.jsonl"
+    );
     let revision = issue_rows(&peer, gate_history, &id);
     assert_eq!(
         revision[0][8..],

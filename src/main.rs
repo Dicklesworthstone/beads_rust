@@ -199,6 +199,7 @@ fn run(mut cli: Cli, json_error_mode: bool) -> Result<i32> {
     }
     let mut startup_recovery_lock = if storage_enabled
         && !observational_startup
+        && !matches!(cli.command, Commands::Init { .. })
         && (command_needs_write_lock
             || should_preopen_storage
             || pending_merge_disposition == PendingMergeStartupDisposition::Refuse)

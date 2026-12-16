@@ -640,8 +640,45 @@ pub(super) fn warn_if_poisoned(path: &str) {
     }
 }
 
+/// Return `true` when the on-disk `-shm` WAL index has a torn header (the two
+/// 48-byte header copies disagree) beside a regular WAL sidecar.
+///
+/// FrankenSQLite 0.5.1 automatically runs first-attacher `-shm` recovery on
+/// `SharedHeaderInvalid` even for unrecognized torn-header damage; ordinary
+/// `br` opens must refuse with `BusyRecovery` so callers see the explicit
+/// `br doctor migrate-schema recover` remediation instead of mutating live
+/// sidecars implicitly.
+pub(super) fn torn_wal_index_header_present(path: &str) -> bool {
+    if !ENGINE_READS_ON_DISK_WAL_INDEX
+        || path.is_empty()
+        || path == ":memory:"
+        || path.starts_with("file:")
+    {
+        return false;
+    }
+    let db = Path::new(path);
+    let wal_path = sidecar(db, "-wal");
+    let Ok(wal_meta) = fs::symlink_metadata(&wal_path) else {
+        return false;
+    };
+    if !wal_meta.file_type().is_file() {
+        return false;
+    }
+    let shm_path = sidecar(db, "-shm");
+    let Ok(shm_meta) = fs::symlink_metadata(&shm_path) else {
+        return false;
+    };
+    if !shm_meta.file_type().is_file() || shm_meta.len() < 96 {
+        return false;
+    }
+    prefix::<96>(&shm_path)
+        .ok()
+        .flatten()
+        .is_some_and(|shm| shm[..48] != shm[48..])
+}
+
 /// Refuse direct read-only engine opens when the on-disk `-shm` WAL index is
-/// poisoned, stale, or uninitialized beside a WAL sidecar.
+/// poisoned, stale, torn, or uninitialized beside a WAL sidecar.
 ///
 /// FrankenSQLite 0.5.1 adopts stock SQLite's first-attacher recovery on plain
 /// `SQLITE_OPEN_READ_ONLY` opens (`ReadOnlyWithWalIndexRecovery`), which would
@@ -659,7 +696,10 @@ pub(super) fn read_only_open_must_refuse_wal_index(path: &str) -> bool {
         return false;
     }
     let db = Path::new(path);
-    if poisoned_index_present(db).unwrap_or(false) || stale_index_present(db).unwrap_or(false) {
+    if poisoned_index_present(db).unwrap_or(false)
+        || stale_index_present(db).unwrap_or(false)
+        || torn_wal_index_header_present(path)
+    {
         return true;
     }
     let wal_path = sidecar(db, "-wal");

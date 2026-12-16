@@ -373,6 +373,10 @@ impl Connection {
     /// Open (or create) a database at `path`.
     pub fn open(path: impl Into<String>) -> Result<Self, FrankenError> {
         let path = path.into();
+        if wal_index::torn_wal_index_header_present(&path) {
+            wal_index::warn_if_poisoned(&path);
+            return Err(FrankenError::BusyRecovery);
+        }
         // An ordinary engine open may hydrate every table into its MemDatabase
         // when a prepared point read selects the optional in-memory fast path.
         // Even a metadata lookup before a one-issue update then reads the whole
@@ -725,7 +729,9 @@ pub mod compat {
     /// [`fsqlite::compat::open_with_flags`]).
     pub fn open_with_flags(path: &str, flags: OpenFlags) -> Result<Connection, FrankenError> {
         let serialized = flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE);
-        if !serialized && wal_index::read_only_open_must_refuse_wal_index(path) {
+        if wal_index::torn_wal_index_header_present(path)
+            || (!serialized && wal_index::read_only_open_must_refuse_wal_index(path))
+        {
             wal_index::warn_if_poisoned(path);
             return Err(FrankenError::BusyRecovery);
         }

@@ -2,9 +2,13 @@ mod common;
 
 use common::cli::{BrWorkspace, run_br, run_br_with_env};
 
-/// Helper to create an issue without auto-flush.
+/// Helper to create an issue without triggering default-path sync.
 fn create_issue(workspace: &BrWorkspace, title: &str, label: &str) {
-    let create = run_br(workspace, ["--no-auto-flush", "create", title], label);
+    let create = run_br(
+        workspace,
+        ["--no-auto-import", "--no-auto-flush", "create", title],
+        label,
+    );
     assert!(create.status.success(), "create failed: {}", create.stderr);
 }
 

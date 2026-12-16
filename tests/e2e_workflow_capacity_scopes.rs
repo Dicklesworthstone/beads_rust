@@ -550,7 +550,9 @@ mod automatic_dependency_release_attribution {
     }
 
     fn ready_capacity_policy(workspace: &BrWorkspace, scopes: &[&str], limit: &str) {
-        let mut policy = String::from("workflow:\n  capacity:\n    scopes:\n");
+        let mut policy = String::from(
+            "workflow:\n  statuses: [open, in_progress, blocked, closed]\n  capacity:\n    scopes:\n",
+        );
         for scope in scopes {
             policy.push_str(&format!(
                 "      {scope}:\n        statuses:\n          open: {{{limit}}}\n"

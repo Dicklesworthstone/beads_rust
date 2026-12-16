@@ -31,28 +31,42 @@ case "$stage" in
     out=$("$tool_bin" doctor --json 2>&1)
     doctor_rc=$?
     set -e
-    # Fail closed at startup: `blocking_write_lock` refuses a non-regular
-    # lock node from lstat alone before any open, so doctor exits
-    # non-zero with the typed refusal instead of running its checks.
+    # Plain `br doctor --json` is observational and classifies the non-regular
+    # lock node from lstat alone as a `write_lock` error without traversing or
+    # replacing the symlink.
     if [ "$doctor_rc" -eq 0 ]; then
       echo "ASSERT FAIL[$stage]: symlinked .write.lock did not fail doctor (beads_rust-5sej)" >&2
       echo "$out" >&2
       exit 1
     fi
-    echo "$out" | grep -q "Refusing unsafe workspace write lock path" || {
-      echo "ASSERT FAIL[$stage]: startup refusal diagnostic missing for symlinked .write.lock" >&2
-      echo "$out" >&2
-      exit 1
-    }
-    echo "$out" | grep -q "expected a regular file, not a symlink or special file" || {
-      echo "ASSERT FAIL[$stage]: refusal did not name the non-regular shape" >&2
+    echo "$out" | jq -e '
+      .ok == false
+      and (.checks[] | select(.name == "write_lock")
+        | select(.status == "error")
+        | select(.details.reason == "non_regular_lock_node")
+        | select(.details.node_kind == "symlink")
+        | select(.details.finding_id == "fm-concurrency_primitives-orphaned-write-lock"))
+    ' >/dev/null || {
+      echo "ASSERT FAIL[$stage]: observational doctor did not emit non_regular_lock_node error for symlinked .write.lock" >&2
       echo "$out" >&2
       exit 1
     }
     assert_symlink_and_target_untouched
     ;;
   post_repair)
-    # Detect-only: --repair must not remove, retarget, or replace the node.
+    # Mutating `--repair` fails closed at startup lock acquisition before any
+    # repair runs, and must never remove, retarget, or replace the node.
+    repair_diag=$(cat "$target_dir/_diag/repair.json" "$target_dir/_diag/repair.stderr" 2>/dev/null || true)
+    echo "$repair_diag" | grep -q "Refusing unsafe workspace write lock path" || {
+      echo "ASSERT FAIL[$stage]: startup refusal diagnostic missing for symlinked .write.lock during --repair" >&2
+      echo "$repair_diag" >&2
+      exit 1
+    }
+    echo "$repair_diag" | grep -q "expected a regular file, not a symlink or special file" || {
+      echo "ASSERT FAIL[$stage]: --repair refusal did not name the non-regular shape" >&2
+      echo "$repair_diag" >&2
+      exit 1
+    }
     assert_symlink_and_target_untouched
     ;;
   post_undo)

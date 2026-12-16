@@ -434,9 +434,32 @@ fn automatic_import_never_transfers_owned_records_to_a_different_issue_identity(
         let recovery = files_in(&beads.join(".br_recovery"));
         move_to_nested(&mut workspace);
         assert_original_identity_read_only(&workspace, &beads);
-        let imported = run_br(
+        // Observational reads refuse stale JSONL without mutating the database.
+        let read_refused = run_br(
             &workspace,
             ["list", "--json"],
+            "durable_identity_observational_read",
+        );
+        assert!(
+            !read_refused.status.success(),
+            "{} {}",
+            read_refused.stdout,
+            read_refused.stderr
+        );
+        let read_error = payload(&read_refused.stdout);
+        let read_message = read_error["error"]["message"].as_str().unwrap();
+        assert!(
+            read_message.contains("Read-only command found JSONL changes requiring import"),
+            "expected observational read refusal, got: {read_message}"
+        );
+        assert_eq!(raw_records(&db), before);
+        assert_eq!(fs::read(&jsonl).unwrap(), source);
+        assert_eq!(files_in(&beads.join(".br_recovery")), recovery);
+
+        // Mutating startup runs automatic import, which must refuse identity transfer.
+        let imported = run_br(
+            &workspace,
+            ["create", "Must not run after identity conflict", "--json"],
             "durable_identity_automatic_import",
         );
         assert!(
@@ -456,9 +479,39 @@ fn automatic_import_never_transfers_owned_records_to_a_different_issue_identity(
         ] {
             assert!(message.contains(expected), "missing {expected}: {message}");
         }
+        let mut after = raw_records(&db);
+        // The mutating command's canonical writable open may refresh the
+        // derived `runtime_schema_witness_v1` cache entry in place for the
+        // schema cookie advanced by `CREATE TABLE operator_owned`; every other
+        // metadata row, every other table, every rowid, and the schema itself
+        // must remain strictly untouched when automatic import refuses.
+        let current_cookie = query_copy(&db, "PRAGMA schema_version")[0][0]
+            .as_integer()
+            .expect("schema_version integer");
+        let expected_cookie_suffix = format!(".cookie-{current_cookie}");
+        if let (Some(before_meta), Some(after_meta)) =
+            (before.get("metadata"), after.get_mut("metadata"))
+            && before_meta.len() == after_meta.len()
+        {
+            for (before_row, after_row) in before_meta.iter().zip(after_meta.iter_mut()) {
+                if before_row.first() == after_row.first()
+                    && before_row.get(1).and_then(SqliteValue::as_text)
+                        == Some("runtime_schema_witness_v1")
+                    && after_row.get(1).and_then(SqliteValue::as_text)
+                        == Some("runtime_schema_witness_v1")
+                    && after_row
+                        .get(2)
+                        .and_then(SqliteValue::as_text)
+                        .is_some_and(|val| {
+                            val.starts_with("schema-") && val.ends_with(&expected_cookie_suffix)
+                        })
+                {
+                    after_row[2] = before_row[2].clone();
+                }
+            }
+        }
         assert_eq!(
-            raw_records(&db),
-            before,
+            after, before,
             "refusal changed original rows, rowids, or schema"
         );
         assert_eq!(fs::read(&jsonl).unwrap(), source);
@@ -484,7 +537,23 @@ fn damaged_rebuild_source(db: &Path) -> Vec<u8> {
             "PRAGMA journal_mode = DELETE",
         ],
     );
-    assert!(!PathBuf::from(format!("{}-wal", db.display())).exists());
+    // FrankenSQLite retires an empty WAL by truncating it to 0 bytes rather
+    // than unlinking it; verify zero pending frames before removing the empty
+    // sidecars so this test isolates damaged-main-header rebuilds.
+    let wal_path = PathBuf::from(format!("{}-wal", db.display()));
+    if wal_path.exists() {
+        assert_eq!(
+            fs::metadata(&wal_path).unwrap().len(),
+            0,
+            "WAL must be fully checkpointed before journal_mode=DELETE cleanup"
+        );
+        fs::remove_file(&wal_path).unwrap();
+    }
+    let shm_path = PathBuf::from(format!("{}-shm", db.display()));
+    if shm_path.exists() {
+        fs::remove_file(&shm_path).unwrap();
+    }
+    assert!(!wal_path.exists());
     assert!(!PathBuf::from(format!("{}-journal", db.display())).exists());
     let mut source = fs::read(db).unwrap();
     source[..16].copy_from_slice(&[0xff; 16]);

@@ -185,6 +185,40 @@ pub fn try_lock_database_inode(file: &File) -> Result<(), TryLockError> {
     }
 }
 
+/// Explicitly release the exclusive database-inode authority lock on `file`.
+///
+/// Calling this before closing `file` releases the open-file-description lock
+/// immediately, even if another thread's `fork()..exec()` window briefly holds
+/// a duplicated descriptor to the same open file description.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+#[allow(unsafe_code)]
+pub fn unlock_database_inode(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let unlock = libc::flock {
+        l_type: libc::c_short::try_from(libc::F_UNLCK).unwrap_or(2),
+        l_whence: libc::c_short::try_from(libc::SEEK_SET).unwrap_or(0),
+        l_start: libc::off_t::try_from(DATABASE_INODE_LOCK_OFFSET).unwrap_or(libc::off_t::MAX - 1),
+        l_len: 1,
+        // Required to be zero for open-file-description locks.
+        l_pid: 0,
+    };
+    // SAFETY: `fcntl(fd, F_OFD_SETLK, &flock)` only reads the `flock` struct,
+    // which outlives the call, and `fd` is a valid open descriptor borrowed
+    // from `file` for the duration of the call.
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &unlock) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Atomically move a pre-locked database candidate to a missing Windows name.
 ///
 /// `std::fs::rename` explicitly replaces an existing destination, while the
@@ -247,6 +281,21 @@ pub fn try_lock_database_inode(file: &File) -> Result<(), TryLockError> {
     file.try_lock()
 }
 
+/// Fallback explicit unlock matching [`try_lock_database_inode`] on non-OFD Unix.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))
+))]
+#[allow(clippy::incompatible_msrv)]
+pub fn unlock_database_inode(file: &File) -> std::io::Result<()> {
+    file.unlock()
+}
+
 /// Windows implementation: one-byte `LockFileEx` at
 /// [`DATABASE_INODE_LOCK_OFFSET`].
 #[cfg(windows)]
@@ -254,6 +303,65 @@ pub fn try_lock_database_inode(file: &File) -> Result<(), TryLockError> {
     #[allow(clippy::cast_sign_loss)]
     let offset = DATABASE_INODE_LOCK_OFFSET as u64;
     try_lock_windows_range(file, offset, 1)
+}
+
+/// Windows explicit unlock matching [`try_lock_database_inode`].
+#[cfg(windows)]
+pub fn unlock_database_inode(file: &File) -> std::io::Result<()> {
+    #[allow(clippy::cast_sign_loss)]
+    let offset = DATABASE_INODE_LOCK_OFFSET as u64;
+    unlock_windows_range(file, offset, 1)
+}
+
+/// Explicit Windows byte-range unlock paired with [`try_lock_windows_range`].
+#[cfg(windows)]
+#[allow(unsafe_code, non_snake_case, clippy::items_after_statements)]
+fn unlock_windows_range(file: &File, offset: u64, length: u32) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: isize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn UnlockFileEx(
+            hFile: isize,
+            dwReserved: u32,
+            nNumberOfBytesToUnlockLow: u32,
+            nNumberOfBytesToUnlockHigh: u32,
+            lpOverlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    let mut overlapped = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: (offset & 0xFFFF_FFFF) as u32,
+        offset_high: (offset >> 32) as u32,
+        h_event: 0,
+    };
+    // SAFETY: the handle is valid for the duration of the synchronous call and
+    // `overlapped` outlives it.
+    let ok = unsafe {
+        UnlockFileEx(
+            file.as_raw_handle() as isize,
+            0,
+            length,
+            0,
+            &raw mut overlapped,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// Non-blocking Windows lock shared by br authority and native SQLite exclusion.
@@ -371,6 +479,33 @@ mod tests {
 
         drop(first);
         try_lock_database_inode(&second).expect("lock must be acquirable after the holder closes");
+    }
+
+    #[test]
+    fn explicit_unlock_releases_inode_lock_despite_duplicated_descriptor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = temp_file(dir.path());
+        // Simulate a sibling thread's `fork..exec` window temporarily holding a
+        // duplicate descriptor to the same open file description.
+        let inherited = first.try_clone().expect("clone open file description");
+        let second = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join("inode-lock-test.db"))
+            .expect("second open");
+
+        try_lock_database_inode(&first).expect("first lock must succeed");
+        assert!(matches!(
+            try_lock_database_inode(&second),
+            Err(TryLockError::WouldBlock)
+        ));
+
+        unlock_database_inode(&first).expect("explicit unlock must succeed");
+        drop(first);
+        try_lock_database_inode(&second).expect(
+            "explicit unlock must release authority even while a duplicate fd remains open",
+        );
+        drop(inherited);
     }
 
     #[test]
