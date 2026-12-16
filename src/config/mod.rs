@@ -12516,8 +12516,13 @@ routing:
         let err = open_storage_with_cli(&beads_dir, &cli)
             .expect_err("read-only miss should wait for recovery lock");
         let message = err.to_string();
+        // Setup before the inner workspace write-lock wait shares the 1ms
+        // budget, so the remaining timeout may drop to 0ms under load, but
+        // must never exceed the requested 1ms limit or revert to the default.
         assert!(
-            message.contains("Timed out after 1ms waiting for write lock"),
+            (0..=1).any(|remaining| message.contains(&format!(
+                "Timed out after {remaining}ms waiting for write lock"
+            ))),
             "{message}"
         );
         assert!(!db_path.exists(), "rebuild must not run without write lock");
@@ -12615,11 +12620,12 @@ routing:
         };
         let blocked_error = open_storage_with_cli(&beads_dir, &blocked_cli)
             .expect_err("permission repair must wait for database-family authority");
+        let blocked_message = blocked_error.to_string();
         assert!(
-            blocked_error
-                .to_string()
-                .contains("Timed out after 1ms waiting for write lock"),
-            "unexpected blocked fallback error: {blocked_error}"
+            (0..=1).any(|remaining| blocked_message.contains(&format!(
+                "Timed out after {remaining}ms waiting for write lock"
+            ))),
+            "unexpected blocked fallback error: {blocked_message}"
         );
         for (sidecar, (bytes, mode)) in sidecars.iter().zip(&before) {
             assert_eq!(fs::read(sidecar).expect("reread namespace sidecar"), *bytes);

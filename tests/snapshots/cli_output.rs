@@ -158,10 +158,20 @@ fn snapshot_doctor_output() {
     assert!(init.status.success());
 
     let output = run_br(&workspace, ["doctor"], "doctor");
-    // Mask this fixture's exact root before generic issue-ID normalization.
-    let stdout = output
+    // Mask this fixture's exact root before generic issue-ID normalization,
+    // and normalize single-digit fresh `.write.lock` ages (0s-9s) so a clock
+    // second boundary between `br init` and `br doctor` does not flake.
+    let mut stdout = output
         .stdout
         .replace(workspace.root.to_string_lossy().as_ref(), "/TMP");
+    for age in 1..=9 {
+        stdout = stdout.replace(
+            &format!(
+                "OK write_lock: .beads/.write.lock is {age}s old (within 300s threshold); not stale"
+            ),
+            "OK write_lock: .beads/.write.lock is 0s old (within 300s threshold); not stale",
+        );
+    }
     assert_snapshot!("doctor_output", normalize_output(&stdout));
 }
 

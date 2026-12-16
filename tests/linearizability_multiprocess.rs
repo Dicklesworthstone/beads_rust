@@ -51,6 +51,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -842,20 +843,37 @@ fn choose_op(
     }
 }
 
-fn worker(pid: usize, harness: &Harness, pool: &Mutex<Pool>, deadline: Instant) -> Vec<Entry> {
+fn worker(
+    pid: usize,
+    harness: &Harness,
+    pool: &Mutex<Pool>,
+    deadline: Instant,
+    hard_deadline: Instant,
+    completed: &AtomicUsize,
+    target_operations: usize,
+) -> Vec<Entry> {
     let mut rng = Xorshift::new(
         0x5DEE_CE66_D1CE_5EED
             ^ (u64::try_from(pid).unwrap_or(0) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
     );
     let mut history = Vec::new();
     let mut seq = 0;
-    while Instant::now() < deadline {
+    loop {
+        let now = Instant::now();
+        if now >= deadline
+            && (completed.load(Ordering::Relaxed) >= target_operations || now >= hard_deadline)
+        {
+            break;
+        }
         let (sources, sinks) = {
             let pool = pool.lock().expect("pool mutex");
             (pool.sources.clone(), pool.sinks.clone())
         };
         let (key, op) = choose_op(&mut rng, pid, seq, &sources, &sinks);
         let entry = harness.execute(pid, seq, &key, op);
+        if !entry.key.is_empty() {
+            completed.fetch_add(1, Ordering::Relaxed);
+        }
         if matches!(entry.op, Op::Create { .. }) && !entry.key.is_empty() {
             pool.lock()
                 .expect("pool mutex")
@@ -1124,15 +1142,33 @@ fn concurrent_br_histories_are_linearizable_and_match_the_published_jsonl() {
     harness.init_workspace();
     let pool = Mutex::new(harness.seed_pool());
 
-    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(seconds);
+    // On loaded hosts 30s of wall clock can yield fewer than MIN_OPERATIONS
+    // even when every invocation succeeds with zero errors (#566). Continue
+    // past the nominal duration until the shared operation floor is reached,
+    // bounded by a hard ceiling so a genuinely wedged binary still fails.
+    let hard_deadline = start + Duration::from_secs(seconds.saturating_mul(6).max(180));
+    let completed = AtomicUsize::new(0);
     let harness_ref = &harness;
     let pool_ref = &pool;
+    let completed_ref = &completed;
     let mut entries: Vec<Entry> = std::thread::scope(|scope| {
         // Spawn every worker before joining any, or the streams would run
         // one after another instead of concurrently.
         let mut handles = Vec::with_capacity(processes);
         for pid in 0..processes {
-            handles.push(scope.spawn(move || worker(pid, harness_ref, pool_ref, deadline)));
+            handles.push(scope.spawn(move || {
+                worker(
+                    pid,
+                    harness_ref,
+                    pool_ref,
+                    deadline,
+                    hard_deadline,
+                    completed_ref,
+                    MIN_OPERATIONS,
+                )
+            }));
         }
         handles
             .into_iter()
@@ -1575,13 +1611,25 @@ fn a_process_that_reports_success_without_writing_is_caught() {
     harness.init_workspace();
     let pool = Mutex::new(harness.seed_pool());
     let deadline = Instant::now() + Duration::from_secs(4);
+    let completed = AtomicUsize::new(0);
     let harness_ref = &harness;
     let pool_ref = &pool;
+    let completed_ref = &completed;
 
     let (liar_history, mut entries): (Vec<Entry>, Vec<Entry>) = std::thread::scope(|scope| {
         let mut honest = Vec::new();
         for pid in 1..3 {
-            honest.push(scope.spawn(move || worker(pid, harness_ref, pool_ref, deadline)));
+            honest.push(scope.spawn(move || {
+                worker(
+                    pid,
+                    harness_ref,
+                    pool_ref,
+                    deadline,
+                    deadline,
+                    completed_ref,
+                    0,
+                )
+            }));
         }
         let liar = scope.spawn(move || {
             let created = harness_ref.execute(
