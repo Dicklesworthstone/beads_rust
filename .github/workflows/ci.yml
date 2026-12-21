@@ -50,7 +50,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2.9.1
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2.9.1
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -72,7 +72,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457  # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c  # v2.91.3
         with:
           tool: cargo-audit
 
@@ -103,7 +103,7 @@ jobs:
           toolchain: nightly-2026-08-31
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2.9.1
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2.9.1
 
       - name: Run shard
         run: scripts/test-shard.sh ${{ matrix.shard }}
@@ -127,7 +127,7 @@ jobs:
           toolchain: nightly-2026-08-31
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2.9.1
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2.9.1
 
       - name: Failure-corpus replay and doctor/recovery postconditions
         run: cargo test --test workspace_failure_replay -- --nocapture
@@ -201,12 +201,12 @@ jobs:
           toolchain: nightly-2026-08-31
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2.9.1
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2.9.1
 
       # Prebuilt binary: compiling cargo-insta from source on the runner
       # failed when a newer nightly rejected its rustix dependency.
       - name: Install cargo-insta
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457  # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c  # v2.91.3
         with:
           tool: cargo-insta@1.46.1
 
@@ -300,7 +300,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2.9.1
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2.9.1
         with:
           key: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}
 
@@ -396,7 +396,7 @@ jobs:
           toolchain: nightly-2026-08-31
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2.9.1
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2.9.1
 
       - name: Build pinned release artifacts before measurement
         id: benchmark_build
@@ -1015,7 +1015,7 @@ jobs:
           toolchain: nightly-2026-08-31
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266  # v2.9.1
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926  # v2.9.1
 
       - name: Run quick E2E tests
         run: scripts/e2e.sh
