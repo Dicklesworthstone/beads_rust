@@ -72,7 +72,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c  # v2.91.3
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df  # v2.91.4
         with:
           tool: cargo-audit
 
@@ -206,7 +206,7 @@ jobs:
       # Prebuilt binary: compiling cargo-insta from source on the runner
       # failed when a newer nightly rejected its rustix dependency.
       - name: Install cargo-insta
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c  # v2.91.3
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df  # v2.91.4
         with:
           tool: cargo-insta@1.46.1
 
