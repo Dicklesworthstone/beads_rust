@@ -78,6 +78,12 @@ br sync --flush-only                 # Optional final export check before git co
 | Non-invasive | **Yes** | N/A | N/A | Yes |
 | AI agent integration | **Yes** | Limited | Limited | No |
 
+### Companion skill
+
+The [beads-br skill](https://jeffreys-skills.md/skills/beads-br?utm_source=github&utm_campaign=beads_rust) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to track tasks, manage dependencies, find ready work and sync issues to git with br.
+It needs a paid subscription; br works without it.
+
 ---
 
 ## Quick Example
