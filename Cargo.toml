@@ -181,7 +181,7 @@ windows-sys = { version = "0.101", features = [
 ] }
 
 [target.'cfg(not(windows))'.dependencies]
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 
 [build-dependencies]
 vergen-gix = { version = "10.0", features = ["build", "cargo", "rustc"] }
