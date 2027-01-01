@@ -649,6 +649,50 @@ fn migration_receipt_matches_route(recorded: &str, requested: &Path) -> Result<b
     }
 }
 
+/// The newest schema a writer without the commit-ready marker could target.
+/// The marker arrived while schema 17 was current; every later writer
+/// records it before installing.
+const LAST_SCHEMA_BEFORE_COMMIT_READY_MARKER: u32 = 17;
+
+/// Whether `run_dir` holds a migration completed by a writer from before the
+/// commit-ready marker: `prepared.json` and an attested `applied.json` for
+/// this database, targeting schema 17 or earlier, and nothing else (#663).
+/// Any other shape returns `false` and keeps the ordinary marker
+/// requirement. A historical pair whose receipt chain fails verification is
+/// an error, never an admission. Receipts are only read.
+fn pre_marker_run_completed(
+    present: &[(&str, PathBuf)],
+    requested: &Path,
+    run_dir: &Path,
+) -> Result<bool> {
+    if present.len() != 1 || present[0].0 != "applied.json" {
+        return Ok(false);
+    }
+    let applied: AppliedMigrationReceipt = read_json(&run_dir.join("applied.json"))?;
+    if applied.forecast.to_version > LAST_SCHEMA_BEFORE_COMMIT_READY_MARKER || !applied.attested {
+        return Ok(false);
+    }
+    if !migration_receipt_matches_route(&applied.database_path, requested)? {
+        return Ok(false);
+    }
+    let run_id = run_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| BeadsError::internal("schema-migration run directory has no name"))?;
+    let args = DoctorMigrateSchemaUndoArgs {
+        run_id: run_id.to_owned(),
+        dry_run: false,
+        json: false,
+    };
+    validate_applied_receipt_against_prepared(
+        &applied,
+        &args,
+        Path::new(&applied.database_path),
+        run_dir,
+    )?;
+    Ok(true)
+}
+
 #[allow(clippy::too_many_lines)]
 fn require_completed_migration_run(
     beads_dir: &Path,
@@ -683,6 +727,9 @@ fn require_completed_migration_run(
         return Ok(());
     }
     let has = |name| present.iter().any(|(observed, _)| *observed == name);
+    if !has("commit-ready.json") && pre_marker_run_completed(&present, requested, run_dir)? {
+        return Ok(());
+    }
     let marker: CommitReadyMigrationReceipt = read_json(&run_dir.join("commit-ready.json"))?;
     validate_commit_ready_marker(&marker, run_dir)?;
     if !migration_receipt_matches_route(&marker.database_path, requested)? {
@@ -3597,7 +3644,7 @@ fn build_plan(db_path: &Path) -> Result<MigrationPlanReceipt> {
 /// The plan note for a schema-19 source, built from the planned target and
 /// the forecast so it cannot name a different destination or omit an
 /// addition the plan makes (#665).
-fn schema19_plan_note(target: i32, forecast: &MigrationForecast) -> String {
+fn schema19_plan_note(target: u32, forecast: &MigrationForecast) -> String {
     let mut additions = Vec::new();
     if forecast.gate_reporter_columns_added {
         additions.push("nullable gate reporter audit fields");
@@ -6259,6 +6306,22 @@ fn validate_applied_receipt_for_path(
     db_path: &Path,
     run_dir: &Path,
 ) -> Result<()> {
+    validate_applied_receipt_against_prepared(applied, args, db_path, run_dir)?;
+    let marker: CommitReadyMigrationReceipt = read_json(&run_dir.join("commit-ready.json"))?;
+    validate_applied_against_commit_ready(applied, &marker, run_dir)?;
+    Ok(())
+}
+
+/// Every check of `validate_applied_receipt_for_path` except the
+/// commit-ready marker: the applied receipt itself and its hash chain back
+/// to `prepared.json`. Writers from before the marker left no marker to
+/// check against (#663).
+fn validate_applied_receipt_against_prepared(
+    applied: &AppliedMigrationReceipt,
+    args: &DoctorMigrateSchemaUndoArgs,
+    db_path: &Path,
+    run_dir: &Path,
+) -> Result<()> {
     validate_raw_family_witness(&applied.raw_before)?;
     validate_schema19_preservation_profile(&applied.forecast)?;
     if let Some(raw_after) = applied.raw_after.as_ref() {
@@ -6332,8 +6395,6 @@ fn validate_applied_receipt_for_path(
             args.run_id
         )));
     }
-    let marker: CommitReadyMigrationReceipt = read_json(&run_dir.join("commit-ready.json"))?;
-    validate_applied_against_commit_ready(applied, &marker, run_dir)?;
     Ok(())
 }
 
@@ -9033,21 +9094,31 @@ mod tests {
 
         impl ReceiptRun {
             fn new(beads_dir: &Path, db_path: &Path, run_id: &str) -> Self {
+                Self::migrating(beads_dir, db_path, run_id, 19, 19)
+            }
+
+            fn migrating(
+                beads_dir: &Path,
+                db_path: &Path,
+                run_id: &str,
+                from_version: u32,
+                to_version: u32,
+            ) -> Self {
                 fs::create_dir_all(beads_dir).unwrap();
                 fs::create_dir_all(db_path.parent().unwrap()).unwrap();
                 if !db_path.exists() {
                     fs::write(db_path, b"receipt tests must not open SQLite").unwrap();
                 }
                 let forecast: MigrationForecast = serde_json::from_value(serde_json::json!({
-                    "from_version": 19,
-                    "to_version": 19,
+                    "from_version": from_version,
+                    "to_version": to_version,
                     "content_hash_rows_rebuilt": 0,
                     "gate_result_history_created": false,
                     "post_migration_maintenance": true,
                 }))
                 .unwrap();
                 let logical_before = LogicalDatabaseWitness {
-                    user_version: 19,
+                    user_version: from_version,
                     integrity_check: "page 54 is never used".to_owned(),
                     schema_sha256: "1".repeat(64),
                     contents_sha256: "2".repeat(64),
@@ -9066,6 +9137,7 @@ mod tests {
                     logical_before: logical_before.clone(),
                 };
                 let logical_after = LogicalDatabaseWitness {
+                    user_version: to_version,
                     integrity_check: "ok".to_owned(),
                     ..logical_before
                 };
@@ -9087,8 +9159,8 @@ mod tests {
                     &self.db_path,
                     &self.logical_after,
                     ReviewedSchemaMigrationEffectsReceipt {
-                        from_version: 19,
-                        to_version: 19,
+                        from_version: self.prepared.forecast.from_version,
+                        to_version: self.prepared.forecast.to_version,
                         content_hash_rows_rebuilt: 0,
                         gate_result_history_created: false,
                         prerequisites_column_added: false,
@@ -9099,6 +9171,17 @@ mod tests {
                         schema19_runtime_upgrade: None,
                         post_migration_maintenance_completed: true,
                     },
+                )
+                .unwrap();
+            }
+
+            /// The receipts a writer from before the commit-ready marker
+            /// left for a completed run: the marker this fixture needed to
+            /// build them moves outside the workspace.
+            fn without_commit_ready_marker(&self, outside: &Path) {
+                fs::rename(
+                    self.run_dir.join("commit-ready.json"),
+                    outside.join("commit-ready.json"),
                 )
                 .unwrap();
             }
@@ -9195,6 +9278,63 @@ mod tests {
                 assert!(message.contains(&self.prepared.run_id), "{message}");
                 message
             }
+        }
+
+        /// A completed run from a writer that predates the commit-ready
+        /// marker is admitted without touching its receipts (#663).
+        #[test]
+        fn pre_marker_completed_run_is_admitted_unchanged() {
+            let temp = TempDir::new().unwrap();
+            let beads = temp.path().join(".beads");
+            let run = ReceiptRun::migrating(&beads, &beads.join("beads.db"), "pre-marker", 14, 17);
+            run.commit_ready();
+            run.applied();
+            run.without_commit_ready_marker(temp.path());
+            let before = file_bytes(&beads);
+            run.admit()
+                .expect("a verified historical completion is not an open transition");
+            assert_eq!(file_bytes(&beads), before);
+        }
+
+        /// Only that exact historical shape skips the marker: a newer target,
+        /// an unattested apply, or a broken receipt chain still fences.
+        #[test]
+        fn markerless_runs_outside_the_historical_shape_still_fence() {
+            let temp = TempDir::new().unwrap();
+            let beads = temp.path().join(".beads");
+            let run = ReceiptRun::migrating(&beads, &beads.join("beads.db"), "modern", 17, 19);
+            run.commit_ready();
+            run.applied();
+            run.without_commit_ready_marker(temp.path());
+            run.refused_without_changes();
+
+            let temp = TempDir::new().unwrap();
+            let beads = temp.path().join(".beads");
+            let run = ReceiptRun::migrating(&beads, &beads.join("beads.db"), "unattested", 14, 17);
+            run.commit_ready();
+            let mut applied = run.applied();
+            applied.attested = false;
+            applied.attestation_errors = vec!["post-install witness mismatch".to_owned()];
+            fs::write(
+                run.run_dir.join("applied.json"),
+                serde_json::to_vec(&applied).unwrap(),
+            )
+            .unwrap();
+            run.without_commit_ready_marker(temp.path());
+            run.refused_without_changes();
+
+            let temp = TempDir::new().unwrap();
+            let beads = temp.path().join(".beads");
+            let run =
+                ReceiptRun::migrating(&beads, &beads.join("beads.db"), "broken-chain", 14, 17);
+            run.commit_ready();
+            run.applied();
+            run.without_commit_ready_marker(temp.path());
+            let prepared_path = run.run_dir.join("prepared.json");
+            let mut prepared = fs::read(&prepared_path).unwrap();
+            prepared.push(b'\n');
+            fs::write(&prepared_path, prepared).unwrap();
+            run.refused_without_changes();
         }
 
         fn file_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
