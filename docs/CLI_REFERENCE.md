@@ -2238,7 +2238,7 @@ staging, reviewing and committing. The atomic index update ends when
 - br validates each nonblank line as a complete issue record, rejects invalid or duplicate records, and refuses to publish an empty survivor set.
 - Before replacing the tracked JSONL, br stores the exact original bytes in a protected `.beads/.br_history/*pre-salvage*.jsonl` backup with target metadata. Automatic age/count rotation excludes protected backups; an explicit history-prune command can still remove them.
 - The cleaned generation is staged, revalidated, conditionally published under the JSONL-family write authority, and then imported from the exact published snapshot.
-- Valid database rows absent from the survivor generation are preserved. br records their count in `database_records_requiring_export`, sets `needs_flush`, and directs the operator to run `br sync --flush-only` to restore the canonical JSONL.
+- Valid database rows absent from the survivor generation are preserved. br records their count in `database_records_requiring_export`, sets `needs_flush`, and directs the operator to review them and run `br sync --merge` to restore the canonical JSONL. A plain `br sync --flush-only` refuses, because the imported JSONL omitted those rows.
 - Text output names every rejected line up to the normal human witness limit. `--json`/`--robot` emits the complete `salvage` receipt, including source/recovered digests, all line/error entries, the exact backup path, publication atomicity, preserved-record count, and whether `needs_flush` was armed.
 
 **Additive reconciliation semantics:**

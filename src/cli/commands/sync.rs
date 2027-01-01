@@ -4348,7 +4348,7 @@ fn execute_import(
             }
             if salvage.needs_flush_set {
                 ctx.warning(&format!(
-                    "{} preserved database record(s) require `br sync --flush-only` to restore JSONL coverage",
+                    "{} preserved database record(s) are absent from the salvaged JSONL; review them, then run `br sync --merge` to restore JSONL coverage (a plain flush refuses to republish rows the import omitted)",
                     salvage.database_records_requiring_export
                 ));
             }
@@ -4431,7 +4431,7 @@ fn execute_import(
             }
             if salvage.needs_flush_set {
                 println!(
-                    "  Follow-up: {} preserved database record(s) require `br sync --flush-only`",
+                    "  Follow-up: {} preserved database record(s) are absent from the salvaged JSONL; review them, then run `br sync --merge` to restore coverage",
                     salvage.database_records_requiring_export
                 );
             }

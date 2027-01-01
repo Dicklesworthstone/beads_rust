@@ -689,11 +689,24 @@ fn cli_import_salvages_one_malformed_record_with_durable_receipt() {
     assert_eq!(status_json["db_newer"], true);
     assert_eq!(status_json["coverage_drift"], true);
 
+    // The imported JSONL omitted the preserved row, so a plain flush keeps
+    // refusing to republish it; the merge the salvage names restores it (#668).
     let flush = run_br(&workspace, ["sync", "--flush-only"], "flush_after_salvage");
     assert!(
-        flush.status.success(),
-        "ordinary flush could not restore salvaged coverage: {}",
+        !flush.status.success() && flush.stderr.contains("omitted by the imported JSONL"),
+        "a plain flush must not republish the omitted row: stdout={} stderr={}",
+        flush.stdout,
         flush.stderr
+    );
+    assert_eq!(
+        fs::read_to_string(&jsonl_path).expect("read JSONL after refused flush"),
+        format!("{first}\n")
+    );
+    let merge = run_br(&workspace, ["sync", "--merge"], "merge_after_salvage");
+    assert!(
+        merge.status.success(),
+        "the merge named by salvage could not restore coverage: {}",
+        merge.stderr
     );
     assert_eq!(
         fs::read_to_string(&jsonl_path).expect("read re-exported JSONL"),
@@ -703,6 +716,41 @@ fn cli_import_salvages_one_malformed_record_with_durable_receipt() {
         fs::read(backup_path).expect("re-read exact salvage backup"),
         corrupted.as_bytes(),
         "later export must not rotate or rewrite the protected salvage backup"
+    );
+}
+
+/// The follow-up printed after salvage names a command that succeeds (#668).
+#[test]
+fn cli_import_salvage_follow_up_names_a_command_that_restores_coverage() {
+    let workspace = setup_workspace_with_issues();
+    let jsonl_path = workspace.root.join(".beads").join("issues.jsonl");
+    let original = fs::read_to_string(&jsonl_path).expect("read exported JSONL");
+    let (first, second) = original.split_once('\n').expect("two exported rows");
+    let second = second.trim_end_matches('\n');
+    fs::write(&jsonl_path, format!("{first}\n{second}trailing\n")).expect("corrupt last row");
+
+    let import = run_br(
+        &workspace,
+        ["sync", "--import-only", "--skip-invalid-records"],
+        "import_salvage_human",
+    );
+    assert!(import.status.success(), "salvage failed: {}", import.stderr);
+    let output = format!("{}{}", import.stdout, import.stderr);
+    assert!(
+        output.contains("run `br sync --merge`")
+            && !output.contains("require `br sync --flush-only`"),
+        "salvage should name the reconciling merge: {output}"
+    );
+
+    let merge = run_br(&workspace, ["sync", "--merge"], "merge_named_by_salvage");
+    assert!(
+        merge.status.success(),
+        "named merge failed: {}",
+        merge.stderr
+    );
+    assert_eq!(
+        fs::read_to_string(&jsonl_path).expect("read restored JSONL"),
+        original
     );
 }
 

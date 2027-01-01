@@ -1205,8 +1205,9 @@ records would remain, conditionally publishes the validated survivor
 generation, and imports that exact snapshot. Salvage is additive and cannot be
 combined with `--force`, `--rebuild`, or `--rename-prefix`. If valid database
 rows were represented only by rejected JSONL records, the receipt reports how
-many were preserved, arms `needs_flush`, and directs you to run
-`br sync --flush-only` to restore JSONL coverage. Unresolved git conflict
+many were preserved, arms `needs_flush`, and directs you to review them and run
+`br sync --merge` to restore JSONL coverage. A plain `br sync --flush-only`
+refuses, because the imported JSONL omitted those rows. Unresolved git conflict
 markers are never skipped. Explicit history-prune commands can still remove a
 protected backup, so retain it until recovery is verified.
 
