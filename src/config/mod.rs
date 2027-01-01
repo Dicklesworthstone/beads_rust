@@ -5013,6 +5013,17 @@ impl OpenStorageResult {
         Ok(())
     }
 
+    /// The bootstrap configuration for a database startup prepared empty for
+    /// an explicit import (it was missing, could not open, or failed its
+    /// post-open probe). That import must seed what an automatic rebuild
+    /// seeds, starting with `issue_prefix` (#670). `None` for every other
+    /// open.
+    #[must_use]
+    pub(crate) fn fresh_import_bootstrap_layer(&self) -> Option<ConfigLayer> {
+        (!self.auto_rebuilt && !self.no_db && self.pending_recovery_backup.is_some())
+            .then(|| self.bootstrap_layer.clone())
+    }
+
     #[must_use]
     pub(crate) fn pending_recovery_dir(&self) -> Option<&Path> {
         self.pending_recovery_backup
@@ -6122,7 +6133,7 @@ fn resolve_bootstrap_issue_prefix(
     Ok("br".to_string())
 }
 
-fn resolve_bootstrap_issue_prefix_snapshot(
+pub(crate) fn resolve_bootstrap_issue_prefix_snapshot(
     bootstrap_layer: &ConfigLayer,
     beads_dir: &Path,
     source: &crate::sync::JsonlSourceSnapshot,

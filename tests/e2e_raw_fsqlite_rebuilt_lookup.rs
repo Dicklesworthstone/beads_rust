@@ -227,6 +227,22 @@ fn e2e_raw_fsqlite_keyed_lookup_matches_full_scan_after_alt_rebuild() {
         rebuild.stderr
     );
 
+    // The rebuild itself stores the prefix; a later create must not be what
+    // supplies it (#670).
+    {
+        let conn = Connection::open(alt_db.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(
+            keyed_text_value(
+                &conn,
+                "SELECT value FROM config WHERE key = ?",
+                "issue_prefix"
+            )
+            .as_deref(),
+            Some("raw"),
+            "the rebuilt database should carry the workspace prefix before any later write"
+        );
+    }
+
     for i in 0..LOOP_COUNT {
         assert_fresh_lookup_round_trip(&workspace, &alt_db, i);
     }

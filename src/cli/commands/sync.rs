@@ -1320,9 +1320,11 @@ fn dispatch_publishing_sync_subcommand(
         }
         SyncOperation::Import => {
             let import_args = import_args_for_prepared_storage(args, open_result);
+            let fresh_bootstrap = open_result.fresh_import_bootstrap_layer();
             let storage_mode = ImportStorageMode {
                 auto_rebuilt: open_result.auto_rebuilt,
                 no_db: open_result.no_db,
+                fresh_bootstrap: fresh_bootstrap.as_ref(),
             };
             let (storage, retained_source, retained_authority) = open_result.import_context();
             execute_import(
@@ -3678,9 +3680,12 @@ fn emit_auto_rebuild_import_result(
 }
 
 #[derive(Clone, Copy)]
-struct ImportStorageMode {
+struct ImportStorageMode<'a> {
     auto_rebuilt: bool,
     no_db: bool,
+    /// Set when startup prepared an empty database for this import; see
+    /// `OpenStorageResult::fresh_import_bootstrap_layer`.
+    fresh_bootstrap: Option<&'a config::ConfigLayer>,
 }
 
 fn maybe_refresh_base_snapshot_after_clean_import(
@@ -3717,7 +3722,7 @@ fn execute_import(
     use_json: bool,
     show_progress: bool,
     retention_days: Option<u64>,
-    storage_mode: ImportStorageMode,
+    storage_mode: ImportStorageMode<'_>,
     retained_source: config::RetainedJsonlSourceRef<'_>,
     retained_authority: Option<&crate::sync::JsonlFamilyWriteLock>,
     db_path: &std::path::Path,
@@ -3726,6 +3731,7 @@ fn execute_import(
     let ImportStorageMode {
         auto_rebuilt,
         no_db,
+        fresh_bootstrap,
     } = storage_mode;
     info!("Starting JSONL import");
     let jsonl_path = &path_policy.jsonl_path;
@@ -3856,6 +3862,18 @@ fn execute_import(
     } else {
         None
     };
+
+    // A database startup prepared empty has none of the configuration an
+    // automatic rebuild seeds. Give it the same issue prefix, resolved from
+    // the bootstrap configuration and this snapshot, so later creates and
+    // opens see the workspace's prefix (#670).
+    if let Some(bootstrap_layer) = fresh_bootstrap
+        && storage.get_config("issue_prefix")?.is_none()
+    {
+        let prefix =
+            config::resolve_bootstrap_issue_prefix_snapshot(bootstrap_layer, beads_dir, source)?;
+        storage.set_config("issue_prefix", &prefix)?;
+    }
 
     // When the caller requested semantics that auto-recovery could not honor
     // (`--rename-prefix`) *and* the JSONL actually contains mismatched IDs
