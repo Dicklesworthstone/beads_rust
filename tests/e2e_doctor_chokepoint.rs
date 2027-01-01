@@ -4858,3 +4858,67 @@ fn doctor_bundle_captures_evidence_with_redaction_and_opt_in_payloads() {
         "--include-db must attach the database bytes verbatim"
     );
 }
+
+/// A database whose timestamps keep changing while doctor copies it was not
+/// inspected at all; doctor must not report that as corruption (#664).
+#[test]
+fn doctor_does_not_call_a_timestamp_change_database_corruption() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, SystemTime};
+
+    let tmp = isolated_tempdir();
+    let ws = tmp.path();
+    br_init(ws);
+    let db = ws.join(".beads/beads.db");
+    let before = fs::read(&db).expect("read db");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let toucher = {
+        let stop = Arc::clone(&stop);
+        let db = db.clone();
+        std::thread::spawn(move || {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(&db)
+                .expect("open db to set its timestamp");
+            let mut tick = 0;
+            while !stop.load(Ordering::Relaxed) {
+                tick += 1;
+                file.set_modified(
+                    SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + tick),
+                )
+                .expect("set db timestamp");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        })
+    };
+    let out = br_cmd(ws)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("br doctor spawned");
+    stop.store(true, Ordering::Relaxed);
+    toucher.join().expect("timestamp thread");
+
+    assert_eq!(
+        fs::read(&db).expect("re-read db"),
+        before,
+        "only timestamps changed"
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|err| {
+        panic!(
+            "doctor --json output did not parse ({err}): stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    let anomalies = report["reliability_audit"]["anomalies"]
+        .as_array()
+        .expect("anomaly list");
+    assert!(
+        !anomalies
+            .iter()
+            .any(|anomaly| anomaly["code"] == "database_corrupt"),
+        "a timestamp change is not corruption: {report}"
+    );
+}

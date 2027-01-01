@@ -15085,6 +15085,10 @@ fn inspect_doctor_database(
     }
 }
 
+/// Pauses between attempts to copy a database that changed while doctor was
+/// copying it (#664). Any metadata change, even a timestamp, aborts a capture.
+const DOCTOR_SNAPSHOT_RETRY_DELAYS_MS: [u64; 3] = [25, 150, 500];
+
 fn inspect_existing_doctor_database(
     db_path: &Path,
     jsonl_path: Option<&Path>,
@@ -15092,7 +15096,89 @@ fn inspect_existing_doctor_database(
     mode: DoctorInspectionMode,
     checks: &mut Vec<CheckResult>,
 ) {
-    if let Err(err) = config::with_database_family_snapshot(db_path, |snapshot_db_path| {
+    let mut retries = 0;
+    let captured = loop {
+        // The capture fails before the inspection starts, so a retry never
+        // repeats a check.
+        match config::with_database_family_snapshot(db_path, |snapshot_db_path| {
+            Ok(inspect_doctor_database_snapshot(
+                db_path,
+                snapshot_db_path,
+                jsonl_path,
+                jsonl_count,
+                mode,
+                checks,
+            ))
+        }) {
+            Err(BeadsError::SyncConflict { .. })
+                if retries < DOCTOR_SNAPSHOT_RETRY_DELAYS_MS.len() =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    DOCTOR_SNAPSHOT_RETRY_DELAYS_MS[retries],
+                ));
+                retries += 1;
+            }
+            outcome => break outcome,
+        }
+    };
+    match captured {
+        Ok(Ok(())) => {}
+        // A database that kept changing was not inspected; that is not
+        // evidence of damage.
+        Err(err @ BeadsError::SyncConflict { .. }) => push_check(
+            checks,
+            "db.snapshot",
+            CheckStatus::Warn,
+            Some(format!(
+                "Database changed during every inspection snapshot, so it was not inspected; rerun doctor when writers are idle: {err}"
+            )),
+            Some(serde_json::json!({ "path": db_path.display().to_string() })),
+        ),
+        Ok(Err(err)) | Err(err) => push_check(
+            checks,
+            "db.open",
+            CheckStatus::Error,
+            Some(format!("Failed to open DB snapshot for inspection: {err}")),
+            Some(serde_json::json!({ "path": db_path.display().to_string() })),
+        ),
+    }
+}
+
+/// Every database probe of one doctor run, against one private copy.
+fn inspect_doctor_database_snapshot(
+    db_path: &Path,
+    snapshot_db_path: &Path,
+    jsonl_path: Option<&Path>,
+    jsonl_count: JsonlCountState,
+    mode: DoctorInspectionMode,
+    checks: &mut Vec<CheckResult>,
+) -> Result<()> {
+    let inspected = inspect_doctor_snapshot_connection(
+        db_path,
+        snapshot_db_path,
+        jsonl_path,
+        jsonl_count,
+        mode,
+        checks,
+    );
+    if mode == DoctorInspectionMode::Full {
+        // The external integrity check reads the same copy as the built-in
+        // one, never the live file, and still runs when the engine cannot
+        // open it (#664).
+        check_sqlite_cli_integrity(snapshot_db_path, checks);
+    }
+    inspected
+}
+
+fn inspect_doctor_snapshot_connection(
+    db_path: &Path,
+    snapshot_db_path: &Path,
+    jsonl_path: Option<&Path>,
+    jsonl_count: JsonlCountState,
+    mode: DoctorInspectionMode,
+    checks: &mut Vec<CheckResult>,
+) -> Result<()> {
+    {
         let conn = Connection::open(snapshot_db_path.to_string_lossy().into_owned())?;
         let _ = conn.execute("PRAGMA busy_timeout=30000");
         if let Err(err) = required_schema_checks(&conn, checks) {
@@ -15156,19 +15242,8 @@ fn inspect_existing_doctor_database(
             check_issue_write_probe(&conn, checks);
         }
         conn.close()?;
-        Ok(())
-    }) {
-        push_check(
-            checks,
-            "db.open",
-            CheckStatus::Error,
-            Some(format!("Failed to open DB snapshot for inspection: {err}")),
-            Some(serde_json::json!({ "path": db_path.display().to_string() })),
-        );
     }
-    if mode == DoctorInspectionMode::Full {
-        check_sqlite_cli_integrity(db_path, checks);
-    }
+    Ok(())
 }
 
 /// Execute the doctor command.
