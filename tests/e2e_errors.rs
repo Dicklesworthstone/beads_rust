@@ -96,6 +96,58 @@ fn assert_issue_title_and_clean_sync_state(
 }
 
 #[test]
+fn required_acceptance_checklist_refuses_a_close_without_checked_boxes() {
+    let workspace = BrWorkspace::new();
+    let init = run_br(&workspace, ["init"], "checklist_init");
+    assert!(init.status.success(), "init failed: {}", init.stderr);
+    fs::write(
+        workspace.root.join(".beads").join("policy.yaml"),
+        "workflow:\n  required_fields:\n    closed: [acceptance_checklist_complete]\n",
+    )
+    .expect("write checklist policy");
+    let create = |title: &str, criteria: &str| {
+        let created = run_br(
+            &workspace,
+            ["create", title, "--acceptance-criteria", criteria],
+            "checklist_create",
+        );
+        assert!(
+            created.status.success(),
+            "create failed: {}",
+            created.stderr
+        );
+        parse_created_id(&created.stdout)
+    };
+
+    let prose = create("Prose only", "Retry keeps its ID");
+    let refused = run_br(
+        &workspace,
+        ["close", &prose, "--json"],
+        "checklist_prose_close",
+    );
+    assert_eq!(refused.status.code(), Some(4), "{}", refused.stderr);
+    let json = parse_error_json(&refused.stdout).expect("structured policy error");
+    assert_eq!(json["error"]["code"], "POLICY_VIOLATION");
+    let violations = json["error"]["context"]["violations"]
+        .as_array()
+        .expect("violations");
+    assert_eq!(violations.len(), 1);
+    assert_eq!(
+        violations[0]["gate"],
+        "transition_acceptance_checklist_incomplete"
+    );
+    assert_eq!(violations[0]["detail"]["reason"], "no_checklist_items");
+
+    let checked = create("Checked", "- [x] Retry keeps its ID");
+    let closed = run_br(
+        &workspace,
+        ["close", &checked, "--json"],
+        "checklist_checked_close",
+    );
+    assert!(closed.status.success(), "close failed: {}", closed.stderr);
+}
+
+#[test]
 fn required_due_at_refuses_a_waiting_status_without_a_return_date() {
     let workspace = BrWorkspace::new();
     let init = run_br(&workspace, ["init"], "due_required_init");

@@ -981,6 +981,10 @@ pub enum TransitionRequiredField {
     /// The issue must have a due date after applying the prospective update,
     /// so a waiting status can require a return date (GitHub #658).
     DueAt,
+    /// The acceptance criteria must contain at least one actual checklist
+    /// item, with every item checked, after the prospective update: prose
+    /// alone does not satisfy it (GitHub #652).
+    AcceptanceChecklistComplete,
 }
 
 /// A single gate condition. Two shapes are accepted in YAML, mirroring the
@@ -1562,62 +1566,39 @@ pub fn evaluate_transition_required_fields(
         match field {
             TransitionRequiredField::AcceptanceCriteria
             | TransitionRequiredField::AcceptanceCriteriaPresent => {
-                let presence_only = field == TransitionRequiredField::AcceptanceCriteriaPresent;
-                let required_field = if presence_only {
-                    "acceptance_criteria_present"
-                } else {
-                    "acceptance_criteria"
-                };
-                let criteria = acceptance_criteria.map(str::trim).unwrap_or_default();
-                if criteria.is_empty() {
-                    violations.push(PolicyViolation {
-                        gate: "transition_acceptance_criteria_missing".to_string(),
-                        message: format!(
-                            "transition '{} -> {to}' requires non-empty acceptance criteria for {issue_id}",
-                            from.unwrap_or("initial")
-                        ),
-                        detail: Some(serde_json::json!({
-                            "issue_id": issue_id,
-                            "from": from,
-                            "to": to,
-                            "required_field": required_field,
-                            "reason": "missing",
-                        })),
-                    });
-                    continue;
-                }
-
-                if presence_only {
-                    continue;
-                }
-
-                // This value comes from the dedicated acceptance_criteria
-                // column, so every checklist item in it is a criterion even
-                // when operators organize the field with custom headings.
-                let unchecked = find_unchecked_checklist_items(criteria);
-                if !unchecked.is_empty() {
-                    violations.push(PolicyViolation {
-                        gate: "transition_acceptance_criteria_unchecked".to_string(),
-                        message: format!(
-                            "transition '{} -> {to}' requires all acceptance criteria to be satisfied for {issue_id}; {} unchecked item(s) remain",
-                            from.unwrap_or("initial"),
-                            unchecked.len()
-                        ),
-                        detail: Some(serde_json::json!({
-                            "issue_id": issue_id,
-                            "from": from,
-                            "to": to,
-                            "required_field": "acceptance_criteria",
-                            "reason": "unchecked",
-                            "unchecked": unchecked,
-                        })),
-                    });
+                if let Some(violation) = evaluate_transition_acceptance_criteria(
+                    issue_id,
+                    from,
+                    to,
+                    acceptance_criteria,
+                    field == TransitionRequiredField::AcceptanceCriteriaPresent,
+                ) {
+                    violations.push(violation);
                 }
             }
             TransitionRequiredField::PrerequisitesComplete => {
-                if let Some(violation) =
-                    evaluate_transition_prerequisites(issue_id, from, to, prerequisites)
-                {
+                if let Some(violation) = evaluate_transition_checklist(
+                    issue_id,
+                    from,
+                    to,
+                    prerequisites,
+                    "transition_prerequisites_incomplete",
+                    "prerequisites_complete",
+                    "prerequisite",
+                ) {
+                    violations.push(violation);
+                }
+            }
+            TransitionRequiredField::AcceptanceChecklistComplete => {
+                if let Some(violation) = evaluate_transition_checklist(
+                    issue_id,
+                    from,
+                    to,
+                    acceptance_criteria,
+                    "transition_acceptance_checklist_incomplete",
+                    "acceptance_checklist_complete",
+                    "acceptance",
+                ) {
                     violations.push(violation);
                 }
             }
@@ -1662,14 +1643,79 @@ pub fn evaluate_transition_required_fields(
     violations
 }
 
-fn evaluate_transition_prerequisites(
+/// Acceptance criteria must be non-empty; unless only their presence is
+/// required, every checklist item in them must also be checked.
+fn evaluate_transition_acceptance_criteria(
     issue_id: &str,
     from: Option<&str>,
     to: &str,
-    prerequisites: Option<&str>,
+    acceptance_criteria: Option<&str>,
+    presence_only: bool,
+) -> Option<PolicyViolation> {
+    let required_field = if presence_only {
+        "acceptance_criteria_present"
+    } else {
+        "acceptance_criteria"
+    };
+    let criteria = acceptance_criteria.map(str::trim).unwrap_or_default();
+    if criteria.is_empty() {
+        return Some(PolicyViolation {
+            gate: "transition_acceptance_criteria_missing".to_string(),
+            message: format!(
+                "transition '{} -> {to}' requires non-empty acceptance criteria for {issue_id}",
+                from.unwrap_or("initial")
+            ),
+            detail: Some(serde_json::json!({
+                "issue_id": issue_id,
+                "from": from,
+                "to": to,
+                "required_field": required_field,
+                "reason": "missing",
+            })),
+        });
+    }
+
+    if presence_only {
+        return None;
+    }
+
+    // This value comes from the dedicated acceptance_criteria
+    // column, so every checklist item in it is a criterion even
+    // when operators organize the field with custom headings.
+    let unchecked = find_unchecked_checklist_items(criteria);
+    if unchecked.is_empty() {
+        return None;
+    }
+    Some(PolicyViolation {
+        gate: "transition_acceptance_criteria_unchecked".to_string(),
+        message: format!(
+            "transition '{} -> {to}' requires all acceptance criteria to be satisfied for {issue_id}; {} unchecked item(s) remain",
+            from.unwrap_or("initial"),
+            unchecked.len()
+        ),
+        detail: Some(serde_json::json!({
+            "issue_id": issue_id,
+            "from": from,
+            "to": to,
+            "required_field": "acceptance_criteria",
+            "reason": "unchecked",
+            "unchecked": unchecked,
+        })),
+    })
+}
+
+/// A checklist field must hold at least one item, every one checked.
+fn evaluate_transition_checklist(
+    issue_id: &str,
+    from: Option<&str>,
+    to: &str,
+    field_value: Option<&str>,
+    gate: &str,
+    required_field: &str,
+    noun: &str,
 ) -> Option<PolicyViolation> {
     let checklist =
-        crate::model::acceptance::AcceptanceChecklist::parse(prerequisites.unwrap_or_default());
+        crate::model::acceptance::AcceptanceChecklist::parse(field_value.unwrap_or_default());
     let unchecked: Vec<String> = checklist
         .items()
         .into_iter()
@@ -1685,9 +1731,9 @@ fn evaluate_transition_prerequisites(
         "unchecked"
     };
     Some(PolicyViolation {
-        gate: "transition_prerequisites_incomplete".to_owned(),
+        gate: gate.to_owned(),
         message: format!(
-            "transition '{} -> {to}' requires a non-empty completed prerequisite checklist for {issue_id}; {} item(s), {} unchecked",
+            "transition '{} -> {to}' requires a non-empty completed {noun} checklist for {issue_id}; {} item(s), {} unchecked",
             from.unwrap_or("initial"),
             checklist.len(),
             unchecked.len()
@@ -1696,7 +1742,7 @@ fn evaluate_transition_prerequisites(
             "issue_id": issue_id,
             "from": from,
             "to": to,
-            "required_field": "prerequisites_complete",
+            "required_field": required_field,
             "reason": reason,
             "total": checklist.len(),
             "unchecked": unchecked,
@@ -3912,6 +3958,57 @@ mod tests {
                 .required_fields_for(Some("open"), "closed")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn transition_required_acceptance_checklist_needs_a_box_and_every_box_checked() {
+        let workflow: Workflow =
+            serde_yml::from_str("required_fields:\n  closed: [acceptance_checklist_complete]\n")
+                .expect("acceptance_checklist_complete is an accepted required field");
+        workflow.validate_required_fields().unwrap();
+        let check = |criteria: Option<&str>| {
+            evaluate_transition_required_fields(
+                &workflow,
+                "bd-1",
+                Some("in_progress"),
+                "closed",
+                criteria,
+                None,
+                None,
+                None,
+            )
+        };
+        for (criteria, reason) in [
+            (None, "no_checklist_items"),
+            (Some("Retry keeps its ID"), "no_checklist_items"),
+            (
+                Some("- [x] First try works\n- [ ] Retry keeps its ID\n"),
+                "unchecked",
+            ),
+        ] {
+            let violations = check(criteria);
+            assert_eq!(violations.len(), 1, "{criteria:?}");
+            assert_eq!(
+                violations[0].gate,
+                "transition_acceptance_checklist_incomplete"
+            );
+            let detail = violations[0].detail.as_ref().unwrap();
+            assert_eq!(detail["required_field"], "acceptance_checklist_complete");
+            assert_eq!(detail["reason"], reason, "{criteria:?}");
+        }
+        assert!(check(Some("- [x] First try works\n- [x] Retry keeps its ID\n")).is_empty());
+        // The prerequisites field does not satisfy the acceptance checklist.
+        let prerequisites_only = evaluate_transition_required_fields(
+            &workflow,
+            "bd-1",
+            Some("in_progress"),
+            "closed",
+            None,
+            Some("- [x] Prerequisite done\n"),
+            None,
+            None,
+        );
+        assert_eq!(prerequisites_only.len(), 1);
     }
 
     #[test]
