@@ -23238,6 +23238,18 @@ impl SqliteStorage {
         issue: &Issue,
         source_repo_path: ImportSourceRepoPath,
     ) -> Result<bool> {
+        // A caller that supplies no content hash still stores the derived
+        // one: content matching finds an existing owner under another ID by
+        // it, and comment ownership follows that owner (#662).
+        let hashed;
+        let issue = if issue.content_hash.is_none() {
+            let mut with_hash = issue.clone();
+            with_hash.content_hash = Some(with_hash.compute_content_hash());
+            hashed = with_hash;
+            &hashed
+        } else {
+            issue
+        };
         let timestamps = ImportIssueTimestampStrings::from_issue(issue);
 
         // Narrow existence probe: don't deserialize the row, just check
