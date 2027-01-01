@@ -674,34 +674,39 @@ fn dep_add(
         let issue_id_display = dep_display_text(&issue_id);
         let depends_on_id_display = dep_display_text(&depends_on_id);
         let dep_type_display = dep_display_text(dep_type.as_str());
+        // The arrow follows argument order (issue -> what it depends on),
+        // which reads backwards for `blocks`. Spell the relationship out in
+        // every human mode, so an inverted call is visible (#656).
+        let relationship = match dep_type {
+            DependencyType::Blocks => Some(format!(
+                "{depends_on_id_display} now blocks {issue_id_display}"
+            )),
+            DependencyType::ParentChild => Some(format!(
+                "{depends_on_id_display} is parent of {issue_id_display}"
+            )),
+            DependencyType::WaitsFor => Some(format!(
+                "{issue_id_display} waits for {depends_on_id_display}"
+            )),
+            _ => None,
+        };
         if ctx.is_rich() {
             // Rich mode: Show detailed visual feedback
             ctx.success(&format!(
                 "Added dependency: {} → {}",
                 issue_id_display, depends_on_id_display
             ));
-            let relationship = match dep_type {
-                DependencyType::Blocks => format!(
-                    "  {} now blocks {}",
-                    depends_on_id_display, issue_id_display
-                ),
-                DependencyType::ParentChild => {
-                    format!(
-                        "  {} is parent of {}",
-                        depends_on_id_display, issue_id_display
-                    )
-                }
-                DependencyType::WaitsFor => {
-                    format!("  {} waits for {}", issue_id_display, depends_on_id_display)
-                }
-                _ => format!("  Relationship: {}", dep_type_display),
-            };
-            ctx.print_line(&relationship);
+            ctx.print_line(&format!(
+                "  {}",
+                relationship.unwrap_or_else(|| format!("Relationship: {dep_type_display}"))
+            ));
         } else {
             ctx.success(&format!(
                 "Added dependency: {} -> {} ({})",
                 issue_id_display, depends_on_id_display, dep_type_display
             ));
+            if let Some(relationship) = relationship {
+                ctx.print_line(&format!("  {relationship}"));
+            }
         }
     } else {
         let issue_id_display = dep_display_text(&issue_id);

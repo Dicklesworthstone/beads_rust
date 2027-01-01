@@ -17,6 +17,57 @@ fn parse_created_id(stdout: &str) -> String {
     id_part.trim().to_string()
 }
 
+#[test]
+fn e2e_dep_add_plain_output_names_the_blocker() {
+    let _log = common::test_log("e2e_dep_add_plain_output_names_the_blocker");
+    let workspace = BrWorkspace::new();
+    let init = run_br(&workspace, ["init"], "init");
+    assert!(init.status.success(), "init failed: {}", init.stderr);
+    let create = |title: &str| {
+        let created = run_br(&workspace, ["create", title], "create");
+        assert!(
+            created.status.success(),
+            "create failed: {}",
+            created.stderr
+        );
+        parse_created_id(&created.stdout)
+    };
+    let gate = create("Launch gate");
+    let prerequisite = create("Prerequisite");
+
+    // The gate depends on the prerequisite: the prerequisite blocks the gate.
+    let added = run_br(&workspace, ["dep", "add", &gate, &prerequisite], "dep_add");
+    assert!(added.status.success(), "dep add failed: {}", added.stderr);
+    assert!(
+        added
+            .stdout
+            .contains(&format!("{prerequisite} now blocks {gate}")),
+        "plain output should name the blocker: {}",
+        added.stdout
+    );
+    assert!(
+        !added
+            .stdout
+            .contains(&format!("{gate} now blocks {prerequisite}")),
+        "{}",
+        added.stdout
+    );
+
+    // A related edge blocks nothing, so no blocking sentence is printed.
+    let other = create("Related note");
+    let related = run_br(
+        &workspace,
+        ["dep", "add", &other, &gate, "--type", "related"],
+        "dep_add_related",
+    );
+    assert!(
+        related.status.success(),
+        "dep add failed: {}",
+        related.stderr
+    );
+    assert!(!related.stdout.contains("now blocks"), "{}", related.stdout);
+}
+
 fn parse_json_u64(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| {
         let raw = value.to_string();

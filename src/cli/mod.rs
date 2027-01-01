@@ -2298,11 +2298,13 @@ pub struct CapacityExemptionsArgs {
 
 #[derive(Args, Debug, Default)]
 pub struct DepAddArgs {
-    /// Issue ID (the one that will depend on something)
+    /// Issue ID (the one that will depend on something; for `blocks`, the
+    /// blocked issue)
     #[arg(add = ArgValueCompleter::new(issue_id_completer))]
     pub issue: String,
 
-    /// Target issue ID (the one being depended on)
+    /// Target issue ID (the one being depended on; for `blocks`, the blocker,
+    /// which must close before ISSUE is ready)
     #[arg(add = ArgValueCompleter::new(issue_id_completer))]
     pub depends_on: String,
 
