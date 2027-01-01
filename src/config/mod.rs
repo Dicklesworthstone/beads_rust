@@ -6867,7 +6867,7 @@ pub struct StartupConfig {
     pub merged_config: ConfigLayer,
 }
 
-const STARTUP_CACHE_VERSION: u32 = 2;
+const STARTUP_CACHE_VERSION: u32 = 3;
 const STARTUP_CACHE_ENABLE_ENV: &str = "BR_STARTUP_CACHE";
 const STARTUP_CACHE_DIR_ENV: &str = "BR_STARTUP_CACHE_DIR";
 
@@ -6879,12 +6879,27 @@ struct StartupCacheRecord {
     paths: ConfigPaths,
     layers: Vec<ConfigLayer>,
     merged_config: ConfigLayer,
+    /// The database override the paths were resolved with (`--db` or a
+    /// configured one), so that a hit can repeat the JSONL discovery next to
+    /// it. Version 2 records lack it: they still parse, and the version check
+    /// refuses them.
+    #[serde(default)]
+    db_override: Option<PathBuf>,
 }
 
 impl StartupCacheRecord {
-    fn into_startup(self) -> StartupConfig {
+    fn into_startup(self, beads_dir: &Path) -> StartupConfig {
+        // Which JSONL file discovery picks depends on which of `issues.jsonl`
+        // and `beads.jsonl` exist (#675). The witness does not watch them:
+        // every flush rewrites the file, so watching it would miss the cache
+        // after each flush. The resolution is a few metadata lookups, so it
+        // is repeated with the cached metadata instead of trusting the cached
+        // path.
+        let db_override = self.db_override.as_deref().map(normalize_db_override_path);
+        let mut paths = self.paths;
+        paths.jsonl_path = resolve_jsonl_path(beads_dir, &paths.metadata, db_override.as_ref());
         StartupConfig {
-            paths: self.paths,
+            paths,
             layers: self.layers,
             merged_config: self.merged_config,
         }
@@ -7035,6 +7050,15 @@ pub(crate) fn load_startup_config_with_paths_uncached(
     beads_dir: &Path,
     db_override: Option<&PathBuf>,
 ) -> Result<StartupConfig> {
+    load_startup_config_and_db_override(beads_dir, db_override).map(|(startup, _)| startup)
+}
+
+/// The uncached startup load, also returning the database override the paths
+/// were resolved with (the given one, else the first configured one).
+fn load_startup_config_and_db_override(
+    beads_dir: &Path,
+    db_override: Option<&PathBuf>,
+) -> Result<(StartupConfig, Option<PathBuf>)> {
     let legacy_user = load_legacy_user_config()?;
     let user = load_user_config()?;
     let project = load_project_config(beads_dir)?;
@@ -7057,11 +7081,14 @@ pub(crate) fn load_startup_config_with_paths_uncached(
 
     let paths = ConfigPaths::resolve(beads_dir, resolved_db_override.as_ref())?;
 
-    Ok(StartupConfig {
-        paths,
-        layers,
-        merged_config: merged_startup,
-    })
+    Ok((
+        StartupConfig {
+            paths,
+            layers,
+            merged_config: merged_startup,
+        },
+        resolved_db_override,
+    ))
 }
 
 fn load_startup_config_with_paths_cached_at(
@@ -7079,7 +7106,8 @@ fn load_startup_config_with_paths_cached_at(
         return Ok(startup);
     }
 
-    let direct = load_startup_config_with_paths_uncached(beads_dir, db_override)?;
+    let (direct, resolved_db_override) =
+        load_startup_config_and_db_override(beads_dir, db_override)?;
     let after = StartupCacheWitness::capture(beads_dir, db_override);
     if before == after {
         let record = StartupCacheRecord {
@@ -7089,6 +7117,7 @@ fn load_startup_config_with_paths_cached_at(
             paths: direct.paths.clone(),
             layers: direct.layers.clone(),
             merged_config: direct.merged_config.clone(),
+            db_override: resolved_db_override,
         };
         let _ = write_startup_cache_record(&cache_path, &record);
     }
@@ -7110,7 +7139,7 @@ fn try_read_startup_cache(
 
     let after = StartupCacheWitness::capture(beads_dir, db_override);
     if after == *before {
-        Some(record.into_startup())
+        Some(record.into_startup(beads_dir))
     } else {
         None
     }
@@ -11869,6 +11898,103 @@ routing:
     }
 
     #[test]
+    fn startup_config_cache_hit_follows_jsonl_discovery_after_a_rename() {
+        // #675: renaming issues.jsonl to beads.jsonl leaves every watched
+        // file alone, so the record stays valid; the hit must still select
+        // the file that discovery selects now.
+        let temp = TempDir::new().expect("tempdir");
+        let cache = TempDir::new().expect("cache");
+        let beads_dir = temp.path().join(".beads");
+        fs::create_dir_all(&beads_dir).expect("create beads dir");
+        write_single_issue_jsonl(&beads_dir.join("issues.jsonl"), "bd-one", "Discovered");
+
+        let first = load_startup_config_with_paths_cached_at(&beads_dir, None, cache.path())
+            .expect("first");
+        assert_eq!(first.paths.jsonl_path, beads_dir.join("issues.jsonl"));
+        let records = startup_cache_files(cache.path());
+        assert_eq!(records.len(), 1);
+
+        fs::rename(
+            beads_dir.join("issues.jsonl"),
+            beads_dir.join("beads.jsonl"),
+        )
+        .expect("rename jsonl");
+
+        let witness = StartupCacheWitness::capture(&beads_dir, None);
+        let key = startup_cache_key(&beads_dir, &witness);
+        let hit = try_read_startup_cache(
+            &startup_cache_path(cache.path(), &key),
+            &key,
+            &witness,
+            &beads_dir,
+            None,
+        )
+        .expect("the rename keeps the cached record valid");
+        assert_eq!(hit.paths.jsonl_path, beads_dir.join("beads.jsonl"));
+
+        let second = load_startup_config_with_paths_cached_at(&beads_dir, None, cache.path())
+            .expect("second");
+        let direct = load_startup_config_with_paths_uncached(&beads_dir, None).expect("uncached");
+        assert_eq!(second.paths, direct.paths);
+        assert_eq!(startup_cache_files(cache.path()), records);
+    }
+
+    #[test]
+    fn startup_config_cache_hit_follows_a_new_jsonl_beside_a_db_override() {
+        // #675: with --db, discovery looks next to the database, outside the
+        // .beads directory.
+        let temp = TempDir::new().expect("tempdir");
+        let cache = TempDir::new().expect("cache");
+        let beads_dir = temp.path().join(".beads");
+        let other = temp.path().join("other");
+        fs::create_dir_all(&beads_dir).expect("create beads dir");
+        fs::create_dir_all(&other).expect("create db dir");
+        let db = other.join("beads.db");
+
+        let first = load_startup_config_with_paths_cached_at(&beads_dir, Some(&db), cache.path())
+            .expect("first");
+        assert!(first.paths.jsonl_path.ends_with("other/issues.jsonl"));
+
+        write_single_issue_jsonl(&other.join("beads.jsonl"), "bd-one", "Beside the database");
+
+        let second = load_startup_config_with_paths_cached_at(&beads_dir, Some(&db), cache.path())
+            .expect("second");
+        assert!(second.paths.jsonl_path.ends_with("other/beads.jsonl"));
+        let direct =
+            load_startup_config_with_paths_uncached(&beads_dir, Some(&db)).expect("uncached");
+        assert_eq!(second.paths, direct.paths);
+        assert_eq!(startup_cache_files(cache.path()).len(), 1);
+    }
+
+    #[test]
+    fn startup_config_cache_refuses_a_version_2_record_without_calling_it_poisoned() {
+        // Records written before #675 have no db_override. They must still
+        // parse (doctor reports unparsable records as poisoned) and be
+        // refused by version, so the next start rewrites them.
+        let temp = TempDir::new().expect("tempdir");
+        let cache = TempDir::new().expect("cache");
+        let beads_dir = temp.path().join(".beads");
+        fs::create_dir_all(&beads_dir).expect("create beads dir");
+        load_startup_config_with_paths_cached_at(&beads_dir, None, cache.path()).expect("prime");
+        let record_path = startup_cache_files(cache.path())
+            .into_iter()
+            .next()
+            .expect("cache record");
+        let mut record: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&record_path).expect("read record"))
+                .expect("parse record");
+        let object = record.as_object_mut().expect("record object");
+        assert!(object.remove("db_override").is_some());
+        object.insert("version".to_string(), serde_json::json!(2));
+        fs::write(&record_path, record.to_string()).expect("write version 2 record");
+
+        assert!(doctor_inspect_startup_cache_at(cache.path(), &beads_dir, None).is_empty());
+        let witness = StartupCacheWitness::capture(&beads_dir, None);
+        let key = startup_cache_key(&beads_dir, &witness);
+        assert!(try_read_startup_cache(&record_path, &key, &witness, &beads_dir, None).is_none());
+    }
+
+    #[test]
     fn startup_config_cache_rejects_hit_if_witness_changes_during_optimistic_read() {
         let temp = TempDir::new().expect("tempdir");
         let cache = TempDir::new().expect("cache");
@@ -11950,6 +12076,7 @@ routing:
             paths: direct.paths,
             layers: direct.layers,
             merged_config: direct.merged_config,
+            db_override: None,
         };
         let result = write_startup_cache_record(&cache_path, &record);
 
