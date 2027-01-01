@@ -7826,7 +7826,12 @@ fn insert_key_value(layer: &mut ConfigLayer, key: &str, value: String) {
     // are stored under the same canonical key as `issue_prefix`. Preserve
     // external project identifiers, which must match dependency IDs exactly.
     let canonical = canonical_config_key(key);
-    if is_startup_key(key) {
+    // Classify the canonical key too: a dotted environment spelling such as
+    // `lock.timeout` (from BD_LOCK_TIMEOUT) is not in the startup list, but
+    // `lock_timeout` is. Classified by its own spelling it landed in the
+    // runtime layer, which `get` reads first, so it beat an explicit
+    // `--lock-timeout` in the startup layer (#669).
+    if is_startup_key(key) || is_startup_key(&canonical) {
         layer.startup.insert(canonical, value);
     } else {
         layer.runtime.insert(canonical, value);
@@ -9059,6 +9064,44 @@ labels:
         assert!(is_startup_key("lock-timeout"));
         assert!(is_startup_key("git.branch")); // prefix check
         assert!(is_startup_key("routing.policy")); // prefix check
+    }
+
+    #[test]
+    fn every_spelling_of_a_key_lands_in_one_layer() {
+        for (spelling, canonical) in [
+            ("lock-timeout", "lock_timeout"),
+            ("lock.timeout", "lock_timeout"),
+            ("LOCK_TIMEOUT", "lock_timeout"),
+            ("no.auto.flush", "no_auto_flush"),
+            ("flush.debounce", "flush_debounce"),
+        ] {
+            let mut layer = ConfigLayer::default();
+            insert_key_value(&mut layer, spelling, "1".to_string());
+            assert_eq!(
+                layer.startup.get(canonical).map(String::as_str),
+                Some("1"),
+                "{spelling} must be a startup key"
+            );
+            assert!(layer.runtime.is_empty(), "{spelling} leaked into runtime");
+        }
+        for spelling in ["issue-prefix", "issue.prefix", "labels"] {
+            let mut layer = ConfigLayer::default();
+            insert_key_value(&mut layer, spelling, "x".to_string());
+            assert!(
+                layer.startup.is_empty(),
+                "{spelling} must stay a runtime key"
+            );
+            assert_eq!(layer.runtime.len(), 1, "{spelling}");
+        }
+
+        // A higher layer's CLI spelling overrides a lower layer's environment
+        // spelling of the same key.
+        let mut merged = ConfigLayer::default();
+        insert_key_value(&mut merged, "lock.timeout", "3000".to_string());
+        let mut cli = ConfigLayer::default();
+        insert_key_value(&mut cli, "lock-timeout", "1234".to_string());
+        merged.merge_from(&cli);
+        assert_eq!(merged.get("lock_timeout"), Some("1234"));
     }
 
     #[test]
