@@ -350,10 +350,21 @@ fn e2e_sync_merge_relocates_the_local_child_with_its_relations() {
         "show A child",
     );
     assert!(!show_a.stdout.contains("b-label"), "{}", show_a.stdout);
-    assert_eq!(dependency_targets(&clone_b, &blocker), vec![relocated]);
+    assert_eq!(
+        dependency_targets(&clone_b, &blocker),
+        vec![relocated.clone()]
+    );
 
     // A takes B's merged ledger back and converges on the same ids.
     assert_takes_back_and_converges(&clone_a, &clone_b);
+    // ...and on the same comments for every issue the collision touched.
+    for id in [&child_a, &relocated, &parent] {
+        assert_eq!(
+            comment_texts(&clone_a, id),
+            comment_texts(&clone_b, id),
+            "{id}"
+        );
+    }
 }
 
 /// An empty issues.jsonl (a truncated file, an empty checkout) must not make

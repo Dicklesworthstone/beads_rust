@@ -24019,7 +24019,20 @@ impl SqliteStorage {
                 .map(|issue| (issue.id.clone(), issue))
                 .collect::<HashMap<_, _>>();
             let mut capacity_transitions = Vec::with_capacity(affected_ids.len());
+            // The merge treats one ID with two creation times as two issues
+            // and moves one of them to a new ID (#512). When the stored issue
+            // is the one that moved, the comments stored under the old ID are
+            // its comments: the moved issue carries them to its new ID, and
+            // they must not be joined into the issue that now holds the old
+            // one (#661).
+            let mut reassigned_ids = Vec::new();
             for issue in kept {
+                if existing_by_id
+                    .get(&issue.id)
+                    .is_some_and(|existing| existing.created_at != issue.created_at)
+                {
+                    reassigned_ids.push(issue.id.clone());
+                }
                 let from = existing_by_id
                     .get(&issue.id)
                     .map(|existing| existing.status.as_str().to_string());
@@ -24124,6 +24137,7 @@ impl SqliteStorage {
                 storage
                     .upsert_issue_for_import_with_source_repo_path_in_tx(issue, source_repo_path)?;
             }
+            storage.delete_comments_for_import_issue_ids_in_tx(&reassigned_ids)?;
             for issue in kept {
                 storage.sync_labels_for_import_in_tx(&issue.id, &issue.labels)?;
                 storage.sync_dependencies_for_import_in_tx(&issue.id, &issue.dependencies)?;
