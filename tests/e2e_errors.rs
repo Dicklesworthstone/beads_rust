@@ -96,6 +96,70 @@ fn assert_issue_title_and_clean_sync_state(
 }
 
 #[test]
+fn required_due_at_refuses_a_waiting_status_without_a_return_date() {
+    let workspace = BrWorkspace::new();
+    let init = run_br(&workspace, ["init"], "due_required_init");
+    assert!(init.status.success(), "init failed: {}", init.stderr);
+    let issue = run_br(
+        &workspace,
+        ["create", "Waits on a vendor"],
+        "due_required_create",
+    );
+    assert!(issue.status.success(), "create failed: {}", issue.stderr);
+    let id = parse_created_id(&issue.stdout);
+    let claim = run_br(
+        &workspace,
+        ["update", &id, "--status", "in_progress"],
+        "due_required_claim",
+    );
+    assert!(claim.status.success(), "claim failed: {}", claim.stderr);
+    fs::write(
+        workspace.root.join(".beads").join("policy.yaml"),
+        "workflow:\n  required_fields:\n    \"in_progress -> in_review\": [due_at]\n",
+    )
+    .expect("write due_at policy");
+
+    let undated = run_br(
+        &workspace,
+        ["update", &id, "--status", "in_review", "--json"],
+        "due_required_undated",
+    );
+    assert_eq!(undated.status.code(), Some(4), "{}", undated.stderr);
+    let json = parse_error_json(&undated.stdout).expect("structured policy error");
+    assert_eq!(json["error"]["code"], "POLICY_VIOLATION");
+    let violations = json["error"]["context"]["violations"]
+        .as_array()
+        .expect("violations");
+    assert_eq!(violations.len(), 1);
+    assert_eq!(violations[0]["gate"], "transition_due_at_missing");
+    assert_eq!(violations[0]["detail"]["required_field"], "due_at");
+
+    let dated = run_br(
+        &workspace,
+        [
+            "update",
+            &id,
+            "--status",
+            "in_review",
+            "--due",
+            "+2d",
+            "--json",
+        ],
+        "due_required_dated",
+    );
+    assert!(
+        dated.status.success(),
+        "dated update failed: {}",
+        dated.stderr
+    );
+    let storage = SqliteStorage::open(&workspace.root.join(".beads").join("beads.db"))
+        .expect("open storage after the dated transition");
+    let moved = storage.get_issue(&id).unwrap().unwrap();
+    assert_eq!(moved.status.as_str(), "in_review");
+    assert!(moved.due_at.is_some());
+}
+
+#[test]
 fn e2e_error_handling() {
     let _log = common::test_log("e2e_error_handling");
     let workspace = BrWorkspace::new();

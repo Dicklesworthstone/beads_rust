@@ -29,6 +29,7 @@ fn prerequisite_violations(body: &str) -> Vec<crate::close_policy::PolicyViolati
         None,
         Some(body),
         None,
+        None,
     )
 }
 

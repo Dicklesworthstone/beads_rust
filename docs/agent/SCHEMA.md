@@ -64,7 +64,8 @@ Workflow `required_fields` separates presence and completion:
 `acceptance_criteria_present` accepts a nonempty prospective value,
 `acceptance_criteria` additionally refuses unchecked checklist items, and
 `prerequisites_complete` requires at least one prerequisite checklist item
-with every item checked. Matching requirements compose with fresh transition
+with every item checked, and `due_at` requires the issue to have a due date
+(set in the same update with `--due`, or already present). Matching requirements compose with fresh transition
 comments and other policy gates. Force cannot bypass them. A field and status
 submitted together are validated against the proposed field values before
 their atomic mutation.

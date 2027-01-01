@@ -978,6 +978,9 @@ pub enum TransitionRequiredField {
     /// The transition request must carry a new, non-empty comment that is
     /// committed atomically with the status change.
     TransitionComment,
+    /// The issue must have a due date after applying the prospective update,
+    /// so a waiting status can require a return date (GitHub #658).
+    DueAt,
 }
 
 /// A single gate condition. Two shapes are accepted in YAML, mirroring the
@@ -1541,6 +1544,7 @@ fn validate_reporter_names(gate: &str, field: &str, reporters: &[String]) -> Res
 /// Evaluate policy-required fields against the prospective issue state and
 /// request-scoped transition comment.
 #[must_use]
+#[allow(clippy::too_many_arguments)] // One argument per prospective field.
 pub fn evaluate_transition_required_fields(
     workflow: &Workflow,
     issue_id: &str,
@@ -1548,6 +1552,7 @@ pub fn evaluate_transition_required_fields(
     to: &str,
     acceptance_criteria: Option<&str>,
     prerequisites: Option<&str>,
+    due_at: Option<chrono::DateTime<chrono::Utc>>,
     transition_comment: Option<&str>,
 ) -> Vec<PolicyViolation> {
     let required = workflow.required_fields_for(from, to);
@@ -1629,6 +1634,24 @@ pub fn evaluate_transition_required_fields(
                             "from": from,
                             "to": to,
                             "required_field": "transition_comment",
+                            "reason": "missing",
+                        })),
+                    });
+                }
+            }
+            TransitionRequiredField::DueAt => {
+                if due_at.is_none() {
+                    violations.push(PolicyViolation {
+                        gate: "transition_due_at_missing".to_string(),
+                        message: format!(
+                            "transition '{} -> {to}' requires a due date for {issue_id}",
+                            from.unwrap_or("initial")
+                        ),
+                        detail: Some(serde_json::json!({
+                            "issue_id": issue_id,
+                            "from": from,
+                            "to": to,
+                            "required_field": "due_at",
                             "reason": "missing",
                         })),
                     });
@@ -3892,6 +3915,60 @@ mod tests {
     }
 
     #[test]
+    fn transition_required_due_at_checks_the_prospective_due_date() {
+        let workflow: Workflow = serde_yml::from_str(
+            "required_fields:\n  awaiting_close: [transition_comment, due_at]\n",
+        )
+        .expect("due_at is an accepted required field");
+        workflow.validate_required_fields().unwrap();
+        let due = chrono::DateTime::parse_from_rfc3339("2099-01-02T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let missing = evaluate_transition_required_fields(
+            &workflow,
+            "bd-1",
+            Some("in_progress"),
+            "awaiting_close",
+            None,
+            None,
+            None,
+            Some("Waiting on the vendor"),
+        );
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].gate, "transition_due_at_missing");
+        assert_eq!(
+            missing[0].detail.as_ref().unwrap()["required_field"],
+            "due_at"
+        );
+
+        let dated = evaluate_transition_required_fields(
+            &workflow,
+            "bd-1",
+            Some("in_progress"),
+            "awaiting_close",
+            None,
+            None,
+            Some(due),
+            Some("Waiting on the vendor"),
+        );
+        assert!(dated.is_empty(), "{dated:?}");
+
+        // Another target does not inherit the requirement.
+        let elsewhere = evaluate_transition_required_fields(
+            &workflow,
+            "bd-1",
+            Some("in_progress"),
+            "closed",
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(elsewhere.is_empty(), "{elsewhere:?}");
+    }
+
+    #[test]
     fn transition_required_fields_report_missing_and_unchecked_values() {
         let mut workflow = Workflow::default();
         workflow.required_fields.insert(
@@ -3909,6 +3986,7 @@ mod tests {
             "in_review",
             None,
             None,
+            None,
             Some("  "),
         );
         assert_eq!(missing.len(), 2);
@@ -3921,6 +3999,7 @@ mod tests {
             Some("in_progress"),
             "in_review",
             Some("## Phase one\n- [x] Built\n## Phase two\n- [ ] Verified\n"),
+            None,
             None,
             Some("Ready for a fresh review"),
         );
@@ -3942,7 +4021,8 @@ mod tests {
                 "in_review",
                 Some("- [x] Built\n- [X] Verified\n"),
                 None,
-                Some("Ready for a fresh review"),
+                None,
+                Some("Ready for a fresh review")
             )
             .is_empty()
         );
@@ -3967,6 +4047,7 @@ required_fields:
                 "planning",
                 criteria,
                 None,
+                None,
                 Some("Begin planning"),
             );
             assert_eq!(violations.len(), 1);
@@ -3985,7 +4066,8 @@ required_fields:
                     "planning",
                     Some(criteria),
                     None,
-                    Some("Begin planning"),
+                    None,
+                    Some("Begin planning")
                 )
                 .is_empty()
             );
@@ -3996,6 +4078,7 @@ required_fields:
             Some("implementation"),
             "planning",
             Some("- [ ] Not implemented"),
+            None,
             None,
             Some("  "),
         );
@@ -4013,6 +4096,7 @@ required_fields:
             Some("draft"),
             "planning",
             Some("- [ ] Not implemented"),
+            None,
             None,
             Some("Begin planning"),
         );
@@ -4051,6 +4135,7 @@ required_fields:
                 acceptance,
                 prerequisites,
                 None,
+                None,
             );
             assert_eq!(violations.len(), 1, "{prerequisites:?}: {violations:?}");
             assert_eq!(violations[0].gate, "transition_prerequisites_incomplete");
@@ -4069,6 +4154,7 @@ required_fields:
                 acceptance,
                 prerequisites,
                 None,
+                None
             )
             .is_empty()
         );
@@ -4079,6 +4165,7 @@ required_fields:
             "handoff",
             acceptance,
             prerequisites,
+            None,
             Some(" "),
         );
         let gates: Vec<&str> = composed
@@ -4100,7 +4187,8 @@ required_fields:
                 "handoff",
                 Some("- [x] Work complete"),
                 prerequisites,
-                Some("Fresh handoff"),
+                None,
+                Some("Fresh handoff")
             )
             .is_empty()
         );
@@ -4113,6 +4201,7 @@ required_fields:
                 None,
                 None,
                 None,
+                None
             )
             .is_empty()
         );

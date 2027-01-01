@@ -8276,6 +8276,7 @@ impl SqliteStorage {
                 .as_ref()
                 .map(|value| value.as_deref())
                 .unwrap_or(issue.prerequisites.as_deref());
+            let prospective_due_at = update.due_at.unwrap_or(issue.due_at);
             let mut violations = crate::close_policy::evaluate_transition_required_fields(
                 workflow,
                 id,
@@ -8283,6 +8284,7 @@ impl SqliteStorage {
                 to,
                 prospective_acceptance_criteria,
                 prospective_prerequisites,
+                prospective_due_at,
                 update.transition_comment.as_deref(),
             );
 

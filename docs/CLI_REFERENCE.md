@@ -2009,7 +2009,9 @@ required. Both reject absent, empty, and whitespace-only criteria.
 `prerequisites_complete` evaluates the separate `prerequisites` field: it must
 contain at least one Markdown checklist item, and every item must be checked.
 Missing, empty, whitespace-only, prose-only, and unfinished prerequisite
-values fail. Completing prerequisites does not complete or modify acceptance
+values fail. `due_at` requires a due date on the prospective issue, so a
+waiting status can require a return date: `br update ID --status waiting
+--due +2d` satisfies it in one update. Completing prerequisites does not complete or modify acceptance
 criteria, and prerequisite text never creates dependency edges. The rule uses
 the value submitted with the transition, so an old completed value cannot
 authorize a request that clears it or replaces it with unfinished work.
