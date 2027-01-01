@@ -19,6 +19,48 @@ use beads_rust::storage::ListFilters;
 use common::{fixtures::IssueBuilder, test_db};
 
 // ============================================================================
+// LABEL FILTER SIZE (#666)
+// ============================================================================
+
+/// A label on more than 32,766 issues used to fail every filtered count or
+/// list with "placeholder index out of range", because each candidate ID was
+/// bound as a statement parameter. Slow (it builds 32,768 issues), so it runs
+/// only when asked for: `cargo test --test storage_list_filters -- --ignored`.
+#[test]
+#[ignore = "builds 32,768 issues"]
+fn label_on_more_issues_than_statement_parameters() {
+    const LABELED: usize = 32_767;
+    let storage = test_db();
+    let label = vec!["big".to_string()];
+    for index in 0..=LABELED {
+        let issue = IssueBuilder::new(&format!("big-{index}"))
+            .with_id(&format!("bd-big{index}"))
+            .build();
+        storage.upsert_issue_for_import(&issue).unwrap();
+        if index < LABELED {
+            storage.sync_labels_for_import(&issue.id, &label).unwrap();
+        }
+    }
+
+    // A status filter keeps the count on the materialized-candidate path.
+    let filters = ListFilters {
+        labels: Some(label.clone()),
+        statuses: Some(vec![Status::Open]),
+        ..Default::default()
+    };
+    assert_eq!(
+        storage.count_issues_with_filters(&filters).unwrap(),
+        LABELED
+    );
+    let filters = ListFilters {
+        labels: Some(vec!["absent".to_string()]),
+        statuses: Some(vec![Status::Open]),
+        ..Default::default()
+    };
+    assert_eq!(storage.count_issues_with_filters(&filters).unwrap(), 0);
+}
+
+// ============================================================================
 // STATUS FILTER TESTS
 // ============================================================================
 

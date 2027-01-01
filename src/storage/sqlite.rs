@@ -1380,6 +1380,29 @@ fn append_issue_source_with_label_and_joins(
     }
 }
 
+/// Most label-filter candidates bound inline as issue IDs. fsqlite numbers
+/// every parameter of a statement (at most 32,766), and the statement's other
+/// filters need room too, so a larger candidate set uses the equivalent label
+/// subquery instead (#666).
+const LABEL_CANDIDATE_INLINE_MAX: usize = 16_384;
+
+/// Restrict to the label filter's candidates: their IDs inline while there
+/// are at most `inline_max`, otherwise the label subqueries they came from.
+fn append_label_candidate_filter(
+    sql: &mut String,
+    params: &mut Vec<SqliteValue>,
+    issue_ids: &[String],
+    labels_and: &[String],
+    labels_or: &[String],
+    inline_max: usize,
+) {
+    if issue_ids.len() > inline_max {
+        append_label_membership_filters(sql, params, labels_and, labels_or);
+    } else {
+        append_issue_id_membership_filter(sql, params, issue_ids);
+    }
+}
+
 fn append_issue_id_membership_filter(
     sql: &mut String,
     params: &mut Vec<SqliteValue>,
@@ -10010,7 +10033,7 @@ impl SqliteStorage {
         let all_label_ids = self.query_issue_ids_with_all_labels(labels_and)?;
         let any_label_ids = self.query_issue_ids_with_any_label(labels_or)?;
 
-        let ids = match (all_label_ids, any_label_ids) {
+        let mut ids = match (all_label_ids, any_label_ids) {
             (None, None) => return Ok(None),
             (Some(ids), None) | (None, Some(ids)) => ids,
             (Some(all_ids), Some(any_ids)) => {
@@ -10021,6 +10044,10 @@ impl SqliteStorage {
                     .collect()
             }
         };
+        // Sorted here rather than by the queries: fsqlite's ORDER BY on the
+        // labels table cost far more than the lookup itself (#666).
+        ids.sort_unstable();
+        ids.dedup();
 
         Ok(Some(ids))
     }
@@ -10030,7 +10057,7 @@ impl SqliteStorage {
         let ids = match unique_labels.as_slice() {
             [] => return Ok(None),
             [label] => self.query_issue_ids_from_label_sql(
-                "SELECT issue_id FROM labels WHERE label = ? ORDER BY issue_id",
+                "SELECT issue_id FROM labels WHERE label = ?",
                 &[SqliteValue::from(label.as_str())],
             )?,
             _ => {
@@ -10041,8 +10068,7 @@ impl SqliteStorage {
                      FROM labels
                      WHERE label IN ({})
                      GROUP BY issue_id
-                     HAVING COUNT(DISTINCT label) = ?
-                     ORDER BY issue_id",
+                     HAVING COUNT(DISTINCT label) = ?",
                     placeholders.join(",")
                 );
                 let unique_label_count = unique_labels.len();
@@ -10069,8 +10095,7 @@ impl SqliteStorage {
         let sql = format!(
             "SELECT DISTINCT issue_id
              FROM labels
-             WHERE label IN ({})
-             ORDER BY issue_id",
+             WHERE label IN ({})",
             placeholders.join(",")
         );
         let params: Vec<SqliteValue> = labels
@@ -10145,7 +10170,14 @@ impl SqliteStorage {
         }
         sql.push_str(" FROM issues WHERE 1=1");
         if let Some(ref issue_ids) = label_candidate_ids {
-            append_issue_id_membership_filter(&mut sql, &mut params, issue_ids);
+            append_label_candidate_filter(
+                &mut sql,
+                &mut params,
+                issue_ids,
+                labels_and,
+                labels_or,
+                LABEL_CANDIDATE_INLINE_MAX,
+            );
         }
         append_label_exclusion_filter(
             &mut sql,
@@ -10880,7 +10912,14 @@ impl SqliteStorage {
         if label_filters_can_use_uncorrelated_in {
             append_label_membership_filters(&mut sql, &mut params, labels_and, labels_or);
         } else if let Some(ref issue_ids) = label_candidate_ids {
-            append_issue_id_membership_filter(&mut sql, &mut params, issue_ids);
+            append_label_candidate_filter(
+                &mut sql,
+                &mut params,
+                issue_ids,
+                labels_and,
+                labels_or,
+                LABEL_CANDIDATE_INLINE_MAX,
+            );
         }
         append_label_exclusion_filter(
             &mut sql,
@@ -11261,7 +11300,14 @@ impl SqliteStorage {
                 filters.labels_or.as_deref().unwrap_or(&[]),
             );
         } else if let Some(ref issue_ids) = label_candidate_ids {
-            append_issue_id_membership_filter(&mut sql, &mut params, issue_ids);
+            append_label_candidate_filter(
+                &mut sql,
+                &mut params,
+                issue_ids,
+                filters.labels.as_deref().unwrap_or(&[]),
+                filters.labels_or.as_deref().unwrap_or(&[]),
+                LABEL_CANDIDATE_INLINE_MAX,
+            );
         }
         append_label_exclusion_filter(
             &mut sql,
@@ -11427,7 +11473,14 @@ impl SqliteStorage {
             );
         }
         if let Some(ref issue_ids) = label_candidate_ids {
-            append_issue_id_membership_filter(&mut sql, &mut params, issue_ids);
+            append_label_candidate_filter(
+                &mut sql,
+                &mut params,
+                issue_ids,
+                labels_and,
+                labels_or,
+                LABEL_CANDIDATE_INLINE_MAX,
+            );
         }
         append_label_exclusion_filter(
             &mut sql,
@@ -11600,7 +11653,14 @@ impl SqliteStorage {
             match self.label_filter_candidate_ids(labels_and, labels_or)? {
                 Some(issue_ids) if issue_ids.is_empty() => return Ok(0),
                 Some(issue_ids) => {
-                    append_issue_id_membership_filter(&mut sql, &mut params, &issue_ids);
+                    append_label_candidate_filter(
+                        &mut sql,
+                        &mut params,
+                        &issue_ids,
+                        labels_and,
+                        labels_or,
+                        LABEL_CANDIDATE_INLINE_MAX,
+                    );
                 }
                 None => {}
             }
@@ -45209,6 +45269,85 @@ required_fields:
                 .unwrap()
         );
         assert_eq!(storage.count_issues_with_filters(&fast_filters).unwrap(), 3);
+    }
+
+    /// Past `LABEL_CANDIDATE_INLINE_MAX` candidates the label filter uses the
+    /// label subqueries instead of binding every ID (#666). Both forms must
+    /// select the same issues, and the subquery form binds only the labels.
+    #[test]
+    fn test_label_candidate_filter_subquery_form_matches_inline_ids() {
+        let mut storage = SqliteStorage::open_memory().unwrap();
+        let t1 = Utc::now();
+        for (id, labels) in [
+            ("bd-lc4", ["export", "lane-00", "swarm"].as_slice()),
+            ("bd-lc2", ["export"].as_slice()),
+            ("bd-lc3", ["lane-00", "swarm"].as_slice()),
+            ("bd-lc1", ["export", "lane-00"].as_slice()),
+            ("bd-lc5", [].as_slice()),
+        ] {
+            let issue = make_issue(id, id, Status::Open, 2, None, t1, None);
+            storage.create_issue(&issue, "tester").unwrap();
+            for label in labels {
+                storage.add_label(id, label, "tester").unwrap();
+            }
+        }
+        let strings = |labels: &[&str]| -> Vec<String> {
+            labels.iter().map(|label| (*label).to_string()).collect()
+        };
+
+        for (labels_and, labels_or, want) in [
+            (
+                strings(&["export"]),
+                vec![],
+                vec!["bd-lc1", "bd-lc2", "bd-lc4"],
+            ),
+            (
+                strings(&["export", "lane-00"]),
+                vec![],
+                vec!["bd-lc1", "bd-lc4"],
+            ),
+            (
+                vec![],
+                strings(&["swarm", "lane-00"]),
+                vec!["bd-lc1", "bd-lc3", "bd-lc4"],
+            ),
+            (
+                strings(&["lane-00"]),
+                strings(&["export", "swarm"]),
+                vec!["bd-lc1", "bd-lc3", "bd-lc4"],
+            ),
+        ] {
+            let candidates = storage
+                .label_filter_candidate_ids(&labels_and, &labels_or)
+                .unwrap()
+                .unwrap();
+            assert_eq!(candidates, want, "{labels_and:?} {labels_or:?}");
+            for inline_max in [usize::MAX, 0] {
+                let mut sql = String::from("SELECT id FROM issues WHERE 1=1");
+                let mut params = Vec::new();
+                append_label_candidate_filter(
+                    &mut sql,
+                    &mut params,
+                    &candidates,
+                    &labels_and,
+                    &labels_or,
+                    inline_max,
+                );
+                let bound = if inline_max == 0 {
+                    labels_and.len() + labels_or.len() + 1
+                } else {
+                    candidates.len()
+                };
+                assert!(
+                    params.len() <= bound,
+                    "inline_max={inline_max} bound {} parameters: {sql}",
+                    params.len()
+                );
+                sql.push_str(" ORDER BY id");
+                let ids = storage.query_issue_ids_from_sql(&sql, &params).unwrap();
+                assert_eq!(ids, want, "inline_max={inline_max}: {sql}");
+            }
+        }
     }
 
     #[test]
