@@ -325,11 +325,18 @@ fn build_coordination_status_output(
         sort: Some("updated_at".to_string()),
         ..ListFilters::default()
     };
-    let issues: Vec<Issue> = storage
-        .list_issues(&filters)?
-        .into_iter()
-        .filter(|issue| is_coordination_claim(issue, generated_at))
-        .collect();
+    let mut issues: Vec<Issue> = Vec::new();
+    for issue in storage.list_issues(&filters)? {
+        // A claim waiting on an open blocker cannot change hands: claiming
+        // refuses it with the same start-blocker check, so a reclaim would
+        // only fail. Leave it out, as a future deferral is (GitHub #635,
+        // #659); `br blocked` lists it with its blockers.
+        if is_coordination_claim(&issue, generated_at)
+            && storage.get_start_blockers(&issue.id)?.is_empty()
+        {
+            issues.push(issue);
+        }
+    }
     let issue_ids = issues
         .iter()
         .map(|issue| issue.id.clone())

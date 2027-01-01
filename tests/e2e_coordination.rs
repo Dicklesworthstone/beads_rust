@@ -342,6 +342,71 @@ fn coordination_status_uses_offline_snapshot_files_without_live_mail() {
 }
 
 #[test]
+fn coordination_status_leaves_out_a_claim_waiting_on_an_open_blocker() {
+    let _log =
+        common::test_log("coordination_status_leaves_out_a_claim_waiting_on_an_open_blocker");
+    let workspace = BrWorkspace::new();
+    seed_coordination_workspace(&workspace);
+    let reservations = write_empty_reservations(&workspace);
+    let stale_is_listed = |label: &str| {
+        let json = coordination_json(
+            &workspace,
+            &[
+                "coordination",
+                "status",
+                "--json",
+                "--owner-kind",
+                "swarm-agent",
+                "--reservations",
+                &reservations,
+            ],
+            label,
+        );
+        json["claims"]
+            .as_array()
+            .expect("claims array")
+            .iter()
+            .any(|claim| claim["issue"]["id"] == "bd-stale")
+    };
+    assert!(
+        stale_is_listed("status_unblocked"),
+        "the stale claim starts out listed"
+    );
+
+    let created = run_br(
+        &workspace,
+        ["create", "Open blocker", "--json"],
+        "create_blocker",
+    );
+    assert!(
+        created.status.success(),
+        "create failed: {}",
+        created.stderr
+    );
+    let created: Value =
+        serde_json::from_str(&extract_json_payload(&created.stdout)).expect("create json");
+    let blocker = created
+        .get("id")
+        .or_else(|| created.get(0).and_then(|first| first.get("id")))
+        .and_then(Value::as_str)
+        .expect("created id")
+        .to_string();
+    let dep = run_br(&workspace, ["dep", "add", "bd-stale", &blocker], "dep_add");
+    assert!(dep.status.success(), "dep add failed: {}", dep.stderr);
+    assert!(
+        !stale_is_listed("status_blocked"),
+        "a claim waiting on an open blocker must not be offered for reclaim"
+    );
+
+    let close = run_br(&workspace, ["close", &blocker, "--json"], "close_blocker");
+    assert!(close.status.success(), "close failed: {}", close.stderr);
+    assert!(
+        stale_is_listed("status_after_close"),
+        "closing the blocker makes the claim visible again"
+    );
+}
+
+#[test]
 fn coordination_status_emits_reclaim_commands_only_after_snapshot_clears_policy() {
     let _log = common::test_log(
         "coordination_status_emits_reclaim_commands_only_after_snapshot_clears_policy",
