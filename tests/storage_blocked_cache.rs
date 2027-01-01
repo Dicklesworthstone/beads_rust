@@ -11,7 +11,7 @@
 
 mod common;
 
-use beads_rust::model::{DependencyType, Status};
+use beads_rust::model::{DependencyType, IssueType, Status};
 use beads_rust::storage::{IssueUpdate, ReadyFilters, ReadySortPolicy, SqliteStorage};
 use common::{fixtures, test_db};
 
@@ -409,6 +409,97 @@ fn parent_child_transitive_blocking() {
     let ids = blocked_ids(&storage);
     assert!(!ids.contains(&parent.id), "parent unblocked");
     assert!(!ids.contains(&child.id), "child transitively unblocked");
+}
+
+// ===========================================================================
+// 8b. A parent waiting on its own descendant does not block it (#667)
+// ===========================================================================
+
+/// A `blocks` edge from an epic onto its own grandchild used to deadlock
+/// them: the epic waited for the grandchild, and the blocked epic was passed
+/// down to the grandchild, so neither was ever ready. A blocker outside the
+/// subtree must still be passed down to every descendant.
+#[test]
+fn parent_waiting_on_its_own_descendant_does_not_block_it() {
+    let mut storage = test_db();
+
+    let outside = fixtures::issue("own-outside");
+    let mut epic = fixtures::issue("own-epic");
+    epic.issue_type = IssueType::Epic;
+    let child = fixtures::issue("own-child");
+    let sibling = fixtures::issue("own-sibling");
+    let grandchild = fixtures::issue("own-grandchild");
+    for issue in [&outside, &epic, &child, &sibling, &grandchild] {
+        storage.create_issue(issue, "tester").unwrap();
+    }
+    storage
+        .add_dependency(&child.id, &epic.id, "parent-child", "tester")
+        .unwrap();
+    storage
+        .add_dependency(&sibling.id, &epic.id, "parent-child", "tester")
+        .unwrap();
+    storage
+        .add_dependency(&grandchild.id, &child.id, "parent-child", "tester")
+        .unwrap();
+    storage
+        .add_dependency(
+            &epic.id,
+            &grandchild.id,
+            DependencyType::Blocks.as_str(),
+            "tester",
+        )
+        .unwrap();
+
+    let subtree = [&child.id, &sibling.id, &grandchild.id];
+    // Incremental refresh first, then a full rebuild of the cache.
+    for rebuilt in [false, true] {
+        if rebuilt {
+            storage.rebuild_blocked_cache(true).unwrap();
+        }
+        let blocked = blocked_ids(&storage);
+        let ready = ready_ids(&storage);
+        assert!(
+            blocked.contains(&epic.id),
+            "the epic still waits for its grandchild (rebuilt={rebuilt})"
+        );
+        for id in subtree {
+            assert!(
+                !blocked.contains(id) && ready.contains(id),
+                "{id} is blocked only by the epic that waits for it (rebuilt={rebuilt}): blocked={blocked:?} ready={ready:?}"
+            );
+        }
+    }
+
+    // A blocker outside the subtree still holds back the whole subtree.
+    storage
+        .add_dependency(
+            &epic.id,
+            &outside.id,
+            DependencyType::Blocks.as_str(),
+            "tester",
+        )
+        .unwrap();
+    for rebuilt in [false, true] {
+        if rebuilt {
+            storage.rebuild_blocked_cache(true).unwrap();
+        }
+        let blocked = blocked_ids(&storage);
+        for id in subtree {
+            assert!(
+                blocked.contains(id),
+                "{id} must wait for the epic's outside blocker (rebuilt={rebuilt}): blocked={blocked:?}"
+            );
+        }
+    }
+
+    // Once the outside blocker closes, the grandchild is workable again.
+    storage
+        .update_issue(&outside.id, &status_update(Status::Closed), "tester")
+        .unwrap();
+    let ready = ready_ids(&storage);
+    for id in subtree {
+        assert!(ready.contains(id), "{id} ready again: {ready:?}");
+    }
 }
 
 // ===========================================================================

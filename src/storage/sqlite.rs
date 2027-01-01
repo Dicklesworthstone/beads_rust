@@ -13538,7 +13538,20 @@ impl SqliteStorage {
             return;
         }
 
-        let mut queue: Vec<String> = blocked_issues_map.keys().cloned().collect();
+        // A parent passes its blocked state down only for a blocker outside
+        // its own subtree. A parent that waits on its own descendant (a
+        // `blocks` edge onto a child, #667) must not block that descendant in
+        // turn, or each waits for the other and neither is ever ready. The
+        // markers added below come from an ancestor, so a child that receives
+        // one always passes it on.
+        let mut queue: Vec<String> = blocked_issues_map
+            .iter()
+            .filter(|(parent_id, blockers)| {
+                children_by_parent.contains_key(parent_id.as_str())
+                    && Self::has_blocker_outside_subtree(parent_id, blockers, children_by_parent)
+            })
+            .map(|(parent_id, _)| parent_id.clone())
+            .collect();
         let mut seen: HashSet<String> = HashSet::new();
 
         while let Some(parent_id) = queue.pop() {
@@ -13557,6 +13570,30 @@ impl SqliteStorage {
                 }
             }
         }
+    }
+
+    /// Whether any of `parent_id`'s blockers (refs of the form `id:status`)
+    /// lies outside the parent-child subtree below `parent_id`.
+    fn has_blocker_outside_subtree(
+        parent_id: &str,
+        blockers: &[String],
+        children_by_parent: &HashMap<String, Vec<String>>,
+    ) -> bool {
+        let mut subtree: HashSet<&str> = HashSet::new();
+        let mut stack = vec![parent_id];
+        while let Some(node) = stack.pop() {
+            for child in children_by_parent.get(node).into_iter().flatten() {
+                if subtree.insert(child.as_str()) {
+                    stack.push(child.as_str());
+                }
+            }
+        }
+        blockers.iter().any(|blocker| {
+            let id = blocker
+                .rsplit_once(':')
+                .map_or(blocker.as_str(), |(id, _)| id);
+            !subtree.contains(id)
+        })
     }
 
     /// Get issues that are blocked, along with what's blocking them.

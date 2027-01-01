@@ -268,9 +268,25 @@ impl Model {
             .find_map(|(parent, kind)| (kind == "parent-child").then_some(parent))
     }
 
-    /// A child's ancestor must have a real prerequisite to propagate a
-    /// readiness blocker. An epic's open-child rollup never blocks that child
-    /// back. Walking ancestors independently avoids copying the cache's
+    /// Every issue below `id` through parent-child edges, whatever its status.
+    fn descendants(&self, id: &str) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let mut pending = vec![id.to_string()];
+        while let Some(current) = pending.pop() {
+            for (child, parent, kind) in &self.deps {
+                if *parent == current && kind == "parent-child" && found.insert(child.clone()) {
+                    pending.push(child.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// A child's ancestor must have a real prerequisite outside its own
+    /// subtree to propagate a readiness blocker: an ancestor that waits on
+    /// one of its own descendants does not block its descendants in turn
+    /// (#667). An epic's open-child rollup never blocks that child back.
+    /// Walking ancestors independently avoids copying the cache's
     /// propagation algorithm into the oracle.
     fn blocker_refs(&self, id: &str) -> BTreeSet<String> {
         let mut blockers = self.direct_blockers(id);
@@ -281,7 +297,14 @@ impl Model {
                 if !seen.insert(current.clone()) {
                     break;
                 }
-                if !self.direct_blockers(&current).is_empty() {
+                let subtree = self.descendants(&current);
+                let blocked_from_outside = self.direct_blockers(&current).iter().any(|blocker| {
+                    let target = blocker
+                        .rsplit_once(':')
+                        .map_or(blocker.as_str(), |(id, _)| id);
+                    !subtree.contains(target)
+                });
+                if blocked_from_outside {
                     blockers.insert(format!("{parent}:parent-blocked"));
                     break;
                 }
@@ -1129,6 +1152,76 @@ fn model_predicts_the_parent_child_blocker_direction() {
         "dep add mb-0003 -> mb-0000 (parent-child)"
     );
     check_projections(&storage, &model, "after the accepted parent-child edge");
+}
+
+/// The shape the generated sequences found (#667): a parent that waits on
+/// its own grandchild stays blocked alone, on the incremental path that adds
+/// the last parent-child edge; an outside blocker still blocks everything
+/// below it.
+#[test]
+fn a_parent_waiting_on_its_own_descendant_does_not_block_it() {
+    let (mut storage, _dir, _db_path) = fresh_storage();
+    let mut model = Model::default();
+    for _ in 0..4 {
+        apply(
+            &Op::Create {
+                title: "a".to_string(),
+                priority: 0,
+                kind: 0,
+            },
+            &mut storage,
+            &mut model,
+        );
+    }
+    for (from, to, kind, expected) in [
+        (1, 0, 2, "dep add mb-0001 -> mb-0000 (parent-child)"),
+        (0, 2, 0, "dep add mb-0000 -> mb-0002 (blocks)"),
+        (2, 1, 2, "dep add mb-0002 -> mb-0001 (parent-child)"),
+    ] {
+        assert_eq!(
+            apply(&Op::DepAdd { from, to, kind }, &mut storage, &mut model),
+            expected
+        );
+        check_projections(&storage, &model, expected);
+    }
+    assert_eq!(
+        model.blocked(),
+        BTreeMap::from([(
+            "mb-0000".to_string(),
+            BTreeSet::from(["mb-0002:open".to_string()])
+        )])
+    );
+
+    assert_eq!(
+        apply(
+            &Op::DepAdd {
+                from: 0,
+                to: 3,
+                kind: 0
+            },
+            &mut storage,
+            &mut model
+        ),
+        "dep add mb-0000 -> mb-0003 (blocks)"
+    );
+    assert_eq!(
+        model.blocked(),
+        BTreeMap::from([
+            (
+                "mb-0000".to_string(),
+                BTreeSet::from(["mb-0002:open".to_string(), "mb-0003:open".to_string()])
+            ),
+            (
+                "mb-0001".to_string(),
+                BTreeSet::from(["mb-0000:parent-blocked".to_string()])
+            ),
+            (
+                "mb-0002".to_string(),
+                BTreeSet::from(["mb-0001:parent-blocked".to_string()])
+            ),
+        ])
+    );
+    check_projections(&storage, &model, "an outside blocker still propagates");
 }
 
 /// The checker itself must fail readably when a projection drifts from the
