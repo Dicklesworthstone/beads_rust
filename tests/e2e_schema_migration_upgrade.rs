@@ -1242,6 +1242,16 @@ fn released_schema19_plan_apply_undo_preserves_every_original_value() {
             .as_str()
             .is_some_and(|note| note.contains("v0.7.6") && note.contains("not a safe downgrade"))
     );
+    // The note names the planned target and both forecast additions (#665).
+    let note = plan["note"].as_str().unwrap_or_default();
+    assert!(
+        note.contains(&format!(
+            "schema-19 to schema-{} upgrade",
+            current_schema_version()
+        )) && note.contains("gate reporter audit fields")
+            && note.contains("comment revision"),
+        "{note}"
+    );
     assert!(plan["forecast"]["schema19_runtime_upgrade"].is_null());
     assert_eq!(plan["forecast"]["gate_reporter_columns_added"], true);
     assert_eq!(plan["forecast"]["comment_revisions_added"], true);

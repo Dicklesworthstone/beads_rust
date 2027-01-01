@@ -614,19 +614,19 @@ dependency without `--type` succeeds only when that pair has a single type;
 otherwise specify the type to preserve the other relationships.
 
 Existing trackers need an explicit `br doctor migrate-schema plan` and reviewed
-`apply` to reach schema 19. The migration supports canonical schemas 13–18 and
-one strictly checked legacy schema-15 layout, preserving parallel typed edges.
-Databases created by **v0.7.6 already declare schema 19** but need a separate
-runtime layout upgrade for `jsonl_row_receipts` and `close_metadata.closed_by`.
-`br doctor migrate-schema plan --json` reports the exact additions under
-`forecast.schema19_runtime_upgrade`; apply its reviewed token, or run
+`apply` to reach the current schema, 21. The migration supports canonical schemas
+13–20 and one strictly checked legacy schema-15 layout, preserving parallel typed
+edges. Databases created by **v0.7.6 declare schema 19**: their upgrade adds the
+gate reporter audit fields (schema 20), portable comment revision metadata
+(schema 21), and `jsonl_row_receipts` or `close_metadata.closed_by` when a
+database still lacks them. `br doctor migrate-schema plan --json` reports each
+addition under `forecast`; apply its reviewed token, or run
 `br doctor migrate-schema heal`. `heal --dry-run` and `doctor --json` recognize
 the same layout. Reads never perform the upgrade, and migration preserves
 issues, typed dependencies, audit history, configuration, and other database-only
 records without replaying JSONL.
 
-The integer schema version remains 19 across this layout transition. **Replacing
-the executable with v0.7.6 is not a safe downgrade.** Retain the complete recovery
+**Replacing the executable with v0.7.6 is not a safe downgrade.** Retain the complete recovery
 bundle; use the upgraded binary's receipt-bound `undo` before further writes,
 or restore the complete pre-upgrade database family.
 See the [migration reference](docs/CLI_REFERENCE.md#doctor) for eligibility and undo.
@@ -1278,9 +1278,12 @@ file and pass it with `--base`. br only reads the file, so you run Git
 yourself, for example with `issues.jsonl` holding the other side's version:
 
 ```bash
-git show "$(git merge-base HEAD MERGE_HEAD)":.beads/issues.jsonl > ../merge-base.jsonl
-br sync --merge --base ../merge-base.jsonl --allow-external-jsonl
+git show "$(git merge-base HEAD MERGE_HEAD)":.beads/issues.jsonl > merge-base.jsonl &&
+  br sync --merge --base merge-base.jsonl --allow-external-jsonl
 ```
+
+The `--base` path may not contain `..`, so write the ancestor inside the
+repository (and remove it afterwards) rather than beside it.
 
 With a supplied ancestor the ordinary three-way rules apply: a row the
 ancestor holds but the JSONL lacks was deleted on that side, and a change made

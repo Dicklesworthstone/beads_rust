@@ -3036,10 +3036,12 @@ checked the runtime layout. That produced the read refusal and contradictory
 [#596](https://github.com/Dicklesworthstone/beads_rust/issues/596).
 
 `doctor --json` reports the required migration as `schema.runtime`; `plan` and
-`heal --dry-run` inspect the source layout. Fresh plans now target schema 20 and
-report `forecast.gate_reporter_columns_added: true`. The reviewed migration
-adds nullable `gate_result_history.assignee_at_report` and `override_reason`,
-plus either of the older runtime additions when still absent. These known
+`heal --dry-run` inspect the source layout. Fresh plans target the current
+schema 21 and report `forecast.gate_reporter_columns_added: true` and
+`forecast.comment_revisions_added: true`. The reviewed migration adds nullable
+`gate_result_history.assignee_at_report` and `override_reason` (schema 20), the
+portable comment revision metadata (schema 21), plus either of the older
+runtime additions when still absent. These known
 additions do not authorize arbitrary schema repair. Pending merge metadata
 refuses the transition, including an empty or malformed receipt. Preserve the
 database family and complete or diagnose the pending merge against its
@@ -3177,8 +3179,8 @@ br doctor migrate-schema undo \
 `plan` accepts the explicitly reviewed transitions from source schema 4 (the
 released `br 0.1.27` layout), 13, 14, 15 (the #388 gate-history schema), 16 (the
 #384 capacity-exemptions schema created by the released v0.2.19 binary), 17
-(capacity occupancy), 18 (prerequisites), and 19 (typed dependency identity)
-to the current schema 20. The
+(capacity occupancy), 18 (prerequisites), 19 (typed dependency identity), and
+20 (gate reporter audit fields) to the current schema 21. The
 schema-4 profile appends the
 local provenance, agent context, prerequisite, and event attribution columns,
 creates the missing empty workflow tables, and refreshes only the derived

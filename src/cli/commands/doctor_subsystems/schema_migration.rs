@@ -3548,6 +3548,7 @@ fn build_plan(db_path: &Path) -> Result<MigrationPlanReceipt> {
         });
     }
     let plan_token = compute_plan_token(&database_path, &logical_witness, &forecast)?;
+    let schema19_note = (from == 19).then(|| schema19_plan_note(target, &forecast));
 
     Ok(MigrationPlanReceipt {
         schema_version: PLAN_SCHEMA.to_string(),
@@ -3576,15 +3577,8 @@ fn build_plan(db_path: &Path) -> Result<MigrationPlanReceipt> {
              Apply retains the complete original SQLite family and verifies the exact projected \
              state before installation, recovery, and undo"
                 .to_string()
-        } else if from == 19 {
-            "the schema-19 to schema-20 upgrade adds nullable gate reporter audit fields and \
-             any missing reviewed v0.7.6 runtime additions. Every existing verdict, raw value, \
-             hidden rowid, sequence reservation, and operator schema is preserved; historical \
-             assignees and overrides remain unknown. The token binds the complete source \
-             preservation witness. Replacing only the executable is not a safe downgrade: \
-             use receipt-bound undo before further writes or restore the complete pre-upgrade \
-             database family"
-                .to_string()
+        } else if let Some(note) = schema19_note {
+            note
         } else if integrity_clean {
             "review the forecast and retain this receipt; apply will recompute the complete \
              logical witness and refuse semantic drift, then back up the current raw SQLite \
@@ -3598,6 +3592,34 @@ fn build_plan(db_path: &Path) -> Result<MigrationPlanReceipt> {
                 .to_string()
         },
     })
+}
+
+/// The plan note for a schema-19 source, built from the planned target and
+/// the forecast so it cannot name a different destination or omit an
+/// addition the plan makes (#665).
+fn schema19_plan_note(target: i32, forecast: &MigrationForecast) -> String {
+    let mut additions = Vec::new();
+    if forecast.gate_reporter_columns_added {
+        additions.push("nullable gate reporter audit fields");
+    }
+    if forecast.comment_revisions_added {
+        additions.push("portable comment revision metadata");
+    }
+    additions.push("any missing reviewed v0.7.6 runtime additions");
+    let additions = match additions.as_slice() {
+        [only] => (*only).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+        [] => String::new(),
+    };
+    format!(
+        "the schema-19 to schema-{target} upgrade adds {additions}. Every existing verdict, \
+         raw value, hidden rowid, sequence reservation, and operator schema is preserved; \
+         historical assignees and overrides remain unknown. The token binds the complete \
+         source preservation witness. Replacing only the executable is not a safe downgrade: \
+         use receipt-bound undo before further writes or restore the complete pre-upgrade \
+         database family"
+    )
 }
 
 fn emit_plan(plan: &MigrationPlanReceipt, json: bool) -> Result<()> {
